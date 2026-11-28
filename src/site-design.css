@@ -480,3 +480,7 @@ html:lang(he) .target-site .target-hero h1,html:lang(he) .target-site #date-sele
 
 .growth-guide-links summary{min-height:44px;padding-block:8px;cursor:pointer;font-weight:700}
 .target-lectures__content .lecture-details-link{display:inline-flex;align-items:center;min-height:44px;color:inherit;text-decoration:underline;text-underline-offset:4px}
+
+/* Owner-confirmed seasonal tour identity, beside the existing booking action. */
+.target-site .target-hero .target-hero__holiday { margin:0 0 14px; padding:8px 12px; border:1px solid #b99b56; border-radius:6px; color:#ffe6a5; font-size:16px; line-height:1.5; }
+@media(max-width:767px) { .target-site .target-hero .target-hero__holiday { font-size:14px; padding:6px 10px; } }

@@ -1,4 +1,5 @@
 import { IS_PREPROD } from '../utils/preview';
+import { hanukkahTourCopy, isHanukkahTourDate } from '../../../../src/data/hanukkahTour';
 import { privateTourContactHref } from '../../../../src/data/privateTourContact';
 import { makoTourCoverage } from '../../../../src/data/tourCoverage.js';
 import { useState, useRef, useMemo, useEffect } from 'react';
@@ -154,6 +155,7 @@ const BookingSection = ({ onContinue, initialSelection, standalone = false } = {
           <em>{t('bookingDesign.titleAccent')}</em>
         </Heading>
         <p className="booking-screen__description">{t('bookingDesign.description')}</p>
+        <p className="booking-screen__holiday"><strong>{hanukkahTourCopy(i18n.language).headline}</strong></p>
         <div className="booking-screen__host">
           <div className="booking-screen__portrait">
             <img src={hostPortrait} alt="" width="376" height="513" loading="lazy" />
@@ -236,12 +238,13 @@ const BookingSection = ({ onContinue, initialSelection, standalone = false } = {
                 className={`booking-screen__date date-card${selected ? ' is-selected' : ''}${dateStatus.pending ? ' is-pending' : ''}`}
                 disabled={!dateStatus.available}
                 aria-pressed={selected}
-                aria-label={`${t('bookingSection.dateCardLabel', { date: fmtDate(thursday.dateStr) })}, ${dateStatus.text}`}
+                aria-label={`${t('bookingSection.dateCardLabel', { date: fmtDate(thursday.dateStr) })}, ${dateStatus.text}${isHanukkahTourDate(thursday.dateStr) ? ", " + hanukkahTourCopy(i18n.language).badge : ""}`}
                 onClick={() => selectDate(thursday.dateStr)}
               >
                 <span className="booking-screen__day-name">{t('bookingSection.thursday')}</span>
                 <strong>{thursday.day}</strong>
                 <span>{thursday.month} {thursday.dateStr.slice(0, 4)}</span>
+                {isHanukkahTourDate(thursday.dateStr) && <span className="hanukkah-date-badge">{hanukkahTourCopy(i18n.language).badge}</span>}
                 <small>{!dateStatus.pending && <i aria-hidden="true" />}{dateStatus.text}</small>
                 {selected && <CheckCircle className="booking-screen__selected-mark" aria-hidden="true" size={17} />}
               </button>

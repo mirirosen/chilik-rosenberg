@@ -20,19 +20,25 @@ export const useFirebaseData = ({ admin = false } = {}) => {
   const [serverData, setServerData] = useState({ availabilityStatus: 'loading', serverAvailabilityEnabled: true, tourDates: {} });
   useEffect(() => {
     if (!useServerAvailability) return;
-    let stopped = false, controller, expiryTimer, generation = 0;
+    let stopped = false, controller, expiryTimer, refreshTimer, generation = 0;
     const refresh = async () => {
       const attempt = ++generation;
+      // Keep a watchdog for stalled reads; successful reads schedule before their actual expiry.
+      clearTimeout(refreshTimer); refreshTimer = setTimeout(refresh, 30000);
       controller?.abort(); controller = new AbortController();
       try {
         const data = await getServerAvailability({ signal: controller.signal });
         if (stopped || attempt !== generation) return;
         setServerData(data); clearTimeout(expiryTimer);
+        // Closed rows expire in30s. Waiting a full30s to start another read creates false outages.
+        const remaining = data.validUntilMs - Date.now();
+        clearTimeout(refreshTimer);
+        refreshTimer = setTimeout(refresh, Math.max(1000, Math.min(30000, remaining - 10000)));
         expiryTimer = setTimeout(() => { if (!stopped) setServerData({ availabilityStatus: 'error', serverAvailabilityEnabled: true, tourDates: {} }); }, Math.max(0, data.validUntilMs - Date.now()));
       } catch { if (!stopped && attempt === generation) setServerData({ availabilityStatus: 'error', serverAvailabilityEnabled: true, tourDates: {} }); }
     };
-    refresh(); const poll = setInterval(refresh, 30000);
-    return () => { stopped = true; controller?.abort(); clearInterval(poll); clearTimeout(expiryTimer); };
+    refresh();
+    return () => { stopped = true; controller?.abort(); clearTimeout(refreshTimer); clearTimeout(expiryTimer); };
   }, [useServerAvailability]);
   const [demoAvailability, setDemoAvailability] = useState(() => {
     if (!IS_PREPROD) return null;

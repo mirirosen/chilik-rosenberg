@@ -3,6 +3,7 @@ import { trackTourDateSelected } from '../../apps/protected-booking/src/utils/an
 import { bookingConversionCopy, conversionDate } from '../data/bookingConversion';
 import { privateTourContactHref } from '../data/privateTourContact';
 import { freshAvailabilityRow } from '../../apps/protected-booking/src/utils/calendarAvailability';
+import { hanukkahTourCopy, isHanukkahTourDate } from '../data/hanukkahTour';
 import { isSelectableTourDate } from '../../apps/protected-booking/src/utils/dateUtils';
 
 export default function BookingDiscovery({ language='he', loadAvailability, onSelectDate }) {
@@ -26,13 +27,14 @@ export default function BookingDiscovery({ language='he', loadAvailability, onSe
     <h2 id="booking-discovery-title">{copy.title}</h2>
     <div className="booking-discovery__choices">
       <article><h3>{copy.open}</h3><p>{copy.openDetail}</p>
+        <p className="booking-discovery__holiday"><strong>{hanukkahTourCopy(language).headline}</strong></p>
         <a className="booking-discovery__action" href="/booking">{copy.openAction}</a>
         <div className="booking-discovery__nearby" aria-labelledby="booking-nearby-title"><h4 id="booking-nearby-title">{copy.dates}</h4>
-          {dates.length>0 ? <><div className="booking-discovery__dates">{dates.map(date=><button type="button" key={date} aria-label={copy.dateAction + ' ' + conversionDate(date,language)} data-tour-date={date} onClick={()=>{
+          {dates.length>0 ? <><div className="booking-discovery__dates">{dates.map(date=><button type="button" key={date} aria-label={copy.dateAction + ' ' + conversionDate(date,language) + (isHanukkahTourDate(date) ? ', ' + hanukkahTourCopy(language).badge : '')} data-tour-date={date} onClick={()=>{
             const current=freshAvailabilityRow(data,date);
             if(current?.available && current.availableSpots>0 && isSelectableTourDate(date)) { trackTourDateSelected(); onSelectDate(date); }
             else setData(null);
-          }}>{conversionDate(date,language)}</button>)}</div><p className="booking-discovery__note">{copy.availability}</p></> : <p role="status">{loading?copy.loading:copy.fallback}</p>}
+          }}>{conversionDate(date,language)}{isHanukkahTourDate(date) && <span className="hanukkah-date-badge">{hanukkahTourCopy(language).badge}</span>}</button>)}</div><p className="booking-discovery__note">{copy.availability}</p></> : <p role="status">{loading?copy.loading:copy.fallback}</p>}
         </div>
         <a className="booking-discovery__guide" href={english?'/guides/bnei-brak-food-tour-en.html':'/guides/bnei-brak-food-tour.html'}>{copy.guide}</a>
       </article>

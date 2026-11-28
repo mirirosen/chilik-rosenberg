@@ -6,6 +6,7 @@ import { useNavigation } from '../navigation/NavigationContext';
 import { settle } from '../animations/registry';
 import { publicTourQuickFacts } from '../data/organicContent';
 import { bookingConversionCopy } from '../data/bookingConversion';
+import { hanukkahTourCopy } from '../data/hanukkahTour';
 
 // Hero v2 (board 7): one silent loop of five chapters from Chilik's own footage, full-bleed. The left two thirds stay
 // clear; a veil darkens the right third, where the copy sits. The footage carries the scene.
@@ -56,6 +57,7 @@ const Hero = ({ showPlanningFacts = false } = {}) => {
         <p className="target-eyebrow" data-motion="hero-line">{t('hero.badge')}</p>
         <h1 data-motion="hero-line"><span className="target-hero__keyword">{t('hero.keyword')}</span>{' '}{t('hero.title')}</h1>
         <p className="target-hero__subtitle" data-motion="hero-line">{t('hero.subtitle')}</p>
+        <p className="target-hero__holiday"><strong>{hanukkahTourCopy(i18n?.resolvedLanguage || i18n?.language).headline}</strong></p>
         {showPlanningFacts && <ul className="target-hero__facts" aria-label={t('hero.planningFacts')}>
           {publicTourQuickFacts(i18n?.resolvedLanguage || i18n?.language || 'he').map(fact => <li key={fact}>{fact}</li>)}
         </ul>}
