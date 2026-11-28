@@ -59,3 +59,13 @@ describe('mobile continuation delegates to the existing action', () => {
     fireEvent.click(screen.getByRole('button',{name:'המשך לפרטים'})); expect(action).toHaveBeenCalledTimes(1);
   });
 });
+
+it.each([['he', 'סיור חנוכיות'], ['en', 'Menorah tour']])('labels only the Hanukkah suggestion in %s without changing the selected date', async (language, label) => {
+  const choose = vi.fn();
+  render(<BookingDiscovery language={language} loadAvailability={async () => fixture()} onSelectDate={choose} />);
+  const holiday = await screen.findByRole('button', { name: new RegExp(label) });
+  expect(holiday.dataset.tourDate).toBe('2026-12-10');
+  expect(screen.getAllByRole('button', { name: new RegExp(label) })).toHaveLength(1);
+  fireEvent.click(holiday);
+  expect(choose).toHaveBeenCalledWith('2026-12-10');
+});

@@ -128,3 +128,27 @@ it('upcoming Thursdays and cutoff follow Jerusalem before and after DST', async 
   expect(isThursday('2026-11-12')).toBe(true); expect(isThursday('2026-02-30')).toBe(false);
   expect(getNearestThursday(new Date('2026-11-11T22:30:00Z')).toISOString().slice(0, 10)).toBe('2026-11-19');
 });
+
+it('refreshes thirty-second availability before expiry despite response latency, without false outages', async () => {
+  fetch.mockImplementation(async () => {
+    const expires = Date.now() + 30000;
+    await new Promise(resolve => setTimeout(resolve, 5000));
+    return reply(payload(3, expires));
+  });
+  const { useFirebaseData, getAvailableSpots } = await import('../../src/hooks/useFirebaseData');
+  const { result, unmount } = renderHook(useFirebaseData);
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  expect(result.current.availabilityStatus).toBe('ready');
+  const phases = [];
+  for (let second = 0; second < 70; second++) {
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    phases.push(result.current.availabilityStatus);
+    expect(getAvailableSpots(result.current, DATE)).toBe(3);
+  }
+  expect(phases).not.toContain('error');
+  expect(fetch.mock.calls.length).toBeGreaterThan(2);
+  unmount();
+  const calls = fetch.mock.calls.length;
+  await vi.advanceTimersByTimeAsync(60000);
+  expect(fetch).toHaveBeenCalledTimes(calls);
+});

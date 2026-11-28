@@ -4,3 +4,6 @@
 
 .target-site .booking-discovery .booking-discovery__note,.mobile-booking-bar span{font-size:14px}
 .has-mobile-booking-bar{padding-bottom:calc(160px + env(safe-area-inset-bottom))}
+
+.target-site .booking-discovery p.booking-discovery__holiday { padding:8px 12px; background:#fff1cc; color:#5c3b0a; border-radius:6px; line-height:1.5; }
+.hanukkah-date-badge { display:block; margin-top:4px; padding:2px 6px; border-radius:4px; background:#fff1cc; color:#5c3b0a; font-size:12px; font-weight:700; line-height:1.4; }

@@ -43,7 +43,7 @@
 .target-site #date-selection.booking-screen[dir] .booking-screen__dates{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px}
 .target-site #date-selection.booking-screen[dir] .booking-screen__date.date-card{position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;min-width:0;min-height:120px;flex:initial;width:auto;padding:12px 5px;border-radius:12px;border:1px solid #d6cdbd;background:#fffdf8;color:#393125;transition:border-color .18s,background .18s,box-shadow .18s;cursor:pointer}
 .target-site #date-selection.booking-screen[dir] .booking-screen__date.date-card:hover:enabled{border-color:#9b783d;background:#f3ead7;box-shadow:0 3px 10px #5d42100d}
-.target-site #date-selection.booking-screen[dir] .booking-screen__date.date-card.is-selected{background:#35342d;border-color:#35342d;color:#fff5dc;box-shadow:inset 0 0 0 1px #35342d}
+.target-site #date-selection.booking-screen[dir] .booking-screen__date.date-card.is-selected,.target-site #date-selection.booking-screen[dir] .booking-screen__date.date-card.is-selected:hover:enabled{background:#35342d;border-color:#35342d;color:#fff5dc;box-shadow:inset 0 0 0 1px #35342d}
 .target-site #date-selection.booking-screen[dir] .booking-screen__date strong{font-size:30px;line-height:1.1;font-weight:500;font-variant-numeric:tabular-nums}
 .target-site #date-selection.booking-screen[dir] .booking-screen__date>span{font-size:12px}
 .target-site #date-selection.booking-screen[dir] .booking-screen__date .booking-screen__day-name{color:#776b58;font-size:11px}
@@ -176,3 +176,6 @@
 .target-site #date-selection.booking-screen[dir] :is(.booking-screen__error,.booking-screen__notice){font-size:16px}
 .booking-details-shell .booking-form-card :is(input:not([type=checkbox]):not([type=radio]),select,textarea){font-size:16px}
 .booking-details-shell .booking-form-card :is(.text-xs,.text-sm){font-size:14px;line-height:1.6}
+
+.target-site #date-selection.booking-screen[dir] .booking-screen__holiday { margin:12px 0; padding:8px 12px; border-radius:6px; background:#fff1cc; color:#5c3b0a; font-size:16px; line-height:1.5; }
+.target-site #date-selection.booking-screen[dir] .booking-screen__date .hanukkah-date-badge { display:block; margin-top:4px; padding:2px 6px; border-radius:4px; background:#fff1cc; color:#5c3b0a; font-size:12px; font-weight:700; line-height:1.4; }
