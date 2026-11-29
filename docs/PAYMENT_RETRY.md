@@ -1,5 +1,14 @@
 # Declined-card retry (same booking)
 
+**Expiry is not permission to pay again.** After a checkout URL was issued, expiry
+alone does not allow a new attempt. `paymentStatus` may continue returning HTTP 503
+`payment-verification-pending` until a capture is applied or the case is resolved
+manually. An empty complete report is not settlement finality. Replacement is
+allowed only when a checkout was never issued (for example, a failed handshake)
+and unpaid closure is independently verified. The current provider adapter cannot
+independently close or establish finality for a delivered hosted checkout; this
+deliberate fail-safe changes the earlier cancelled/expired HTTP 200 behavior.
+
 `createPayment` with `{ retryBookingId }` lets the booking owner open a fresh Tranzila checkout
 for the same open booking after a declined card (`functions/src/payment-flow.js`, `retry`).
 
@@ -78,12 +87,19 @@ The demo service follows the same closure/key-retention behavior.
 
 ## Closure verification limits and historical reports
 
-Closure verification uses a separate transactional budget: at most one discovery
-per minute and ten per hour for each booking, shared by status, original-key
-resubmission and replacement-key submission. Empty/failed checks consume slots.
-The budget recovers after cooldown/window reset; spending retry's ten lifetime
-`paymentLookups` cannot disable later closure verification. Each discovery retains
-the existing row and pagination caps and independently verifies possible receipts.
+Closure verification uses a separate transactional budget: at most one attempt
+per minute, ten per hour, and **30 over the booking's lifetime**, shared by status,
+original-key resubmission and replacement-key submission. Empty/failed checks and
+recovery of saved row indexes consume slots. Hourly/cooldown resets do not reset
+`closureLookupTotal`; older records seed it from their existing `closureLookups`
+counter (earlier hourly windows were not recorded and cannot be reconstructed).
+Spending retry's ten lifetime `paymentLookups` cannot disable this separate budget.
+After the lifetime cap, request-path provider work stops and unresolved cases stay
+verification-pending for manual resolution. Existing receipts and outstanding
+references remain saved; independently verified webhook or scheduled reconciliation
+receipts can still be applied. Reconciliation retains its own limits and feature
+flag. Each discovery retains the existing row and pagination caps and independently
+verifies possible receipts; each recovery attempts at most 20 saved indexes.
 
 Historical reports are no longer rejected solely because a booking is older than
 48 hours. Both lookup modes retain their request/page/result limits, order and
@@ -101,6 +117,18 @@ second capture ever does happen (e.g. the old checkout page is also paid), it is
 `additionalPaymentReview` by the booking service, recorded and never lost, and the owner
 refunds it by hand. `reconcilePayments` also picks up late captures.
 
+Closure and same-booking retry save discovered indexes before applying any receipt
+and process every row even if another row fails verification or receipt application.
+Every independently verified receipt is retained. Outstanding indexes remain private
+in `closurePendingIndexes`, with `closureDrainIncomplete` enabling bounded recovery
+through status, original-key resubmission, new-key resubmission, or same-booking retry
+even after the booking counts as paid. A partially drained report returns HTTP 503;
+it never opens another checkout. Successful recovery removes only resolved indexes;
+receipt-key deduplication makes replay safe. This recovery does not depend on the
+separately enabled, 24-hour scheduled monitor. Once all discovered rows are drained,
+paid requests stop provider discovery; later captures still depend on callbacks or
+the bounded scheduled monitor.
+
 New-key checkout creation, replay and retry also refuse unresolved delivered
 predecessors, including replacement records left by earlier code. Every verified
 capture uses one atomic transaction to link matching owner/fingerprint bookings
@@ -111,6 +139,13 @@ open `duplicate-payment-across-attempts` admin notice. It cannot reserve a secon
 set of seats. Duplicate callbacks remain idempotent. These local cancellations
 cannot revoke an older hosted checkout; if it captures later its money is also
 recorded for manual refund review. This patch performs no provider voids/refunds.
+
+An unpaid sibling with a legacy schema or unknown reservation state cannot safely
+be cancelled by the current state machine. It is linked to the capture, its stored
+checkout URL and initiation lease are cleared, and `paymentReconciliationRequired`
+plus an open `legacy-payment-sibling-reconciliation` admin notice request manual
+resolution. Its unknown hold/counters are preserved for reconciliation. This cannot
+abort recording the real capture; compatible unpaid siblings are still cancelled.
 
 **To confirm before relying on the retry:** this rule depends on Tranzila's report listing the
 declined transaction as a row. Make one real declined attempt on the live terminal and check

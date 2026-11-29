@@ -81,7 +81,7 @@ function createBookingApi({ onRequest, onSchedule, db, Timestamp, bookings, jobs
     const snap = await bookings.bookingRef(id).get();
     if (!snap.exists || !canReadStatus(snap.data(), user)) return json(res, 404, { error: 'not-found' });
     let b = snap.data();
-    if (viaProvider(b) && !paymentCompleted(b) && (closedUnpaid(b) || b.holdExpiresAt?.toMillis() <= Timestamp.now().toMillis())) b = await paymentFlow.status(b);
+    if (viaProvider(b) && (b.closureDrainIncomplete || (!paymentCompleted(b) && (closedUnpaid(b) || b.holdExpiresAt?.toMillis() <= Timestamp.now().toMillis())))) b = await paymentFlow.status(b);
     return json(res, 200, publicBooking(b));
   }, false, true, true);
   api.updateBookingStatus = endpoint('POST', async (req, res, user) => {

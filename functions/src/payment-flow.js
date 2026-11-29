@@ -8,7 +8,44 @@ const MAX_PAYMENT_LOOKUPS = 10;
 const CLOSURE_LOOKUP_COOLDOWN_MS = 60000;
 const CLOSURE_LOOKUP_WINDOW_MS = 3600000;
 const MAX_CLOSURE_LOOKUPS = 10;
+const MAX_CLOSURE_LIFETIME_LOOKUPS = 30;
 function createPaymentFlow({ db, bookings, Timestamp, provider, urlsFor, clock = Date.now }) {
+  function reportIndexes(discovery) {
+    const indexes = discovery?.transactionIndexes;
+    if (discovery?.complete !== true || !Array.isArray(indexes) || indexes.length > 20 || new Set(indexes).size !== indexes.length || !indexes.every(index => Number.isSafeInteger(index) && index > 0 && index < 1e12)) throw pendingVerification();
+    return indexes;
+  }
+  async function drainReport(booking, indexes) {
+    const ref = bookings.bookingRef(booking.bookingId);
+    // Save references before the first receipt commits. A crash or a partial
+    // verification failure must remain recoverable even after payment completes.
+    await db.runTransaction(async tx => {
+      const current = (await tx.get(ref)).data();
+      const outstanding = [...new Set([...(current.closurePendingIndexes || []), ...indexes])];
+      tx.update(ref, { closurePendingIndexes: outstanding, closureDrainIncomplete: outstanding.length > 0 });
+    });
+    const resolved = new Set();
+    for (const transactionIndex of indexes) {
+      try {
+        const receipt = await provider.verifyTransaction({ booking, transactionIndex });
+        if (receipt?.verified !== true || !['paid', 'decline'].includes(receipt.event)) continue;
+        await bookings.change(booking.bookingId, receipt.event, 'provider:tranzila', receipt, clock());
+        resolved.add(transactionIndex);
+      } catch {
+        // Each row is independent. Retain successes and keep unresolved indexes
+        // for bounded request-path recovery, including failures applying a receipt.
+      }
+    }
+    const b = await db.runTransaction(async tx => {
+      const current = (await tx.get(ref)).data();
+      const outstanding = (current.closurePendingIndexes || []).filter(index => !resolved.has(index));
+      const patch = { closurePendingIndexes: outstanding, closureDrainIncomplete: outstanding.length > 0 };
+      tx.update(ref, patch);
+      return { ...current, ...patch };
+    });
+    if (b.closureDrainIncomplete) throw pendingVerification();
+    return b;
+  }
   async function assertSafePredecessors(tx, booking) {
     const previous = await bookings.assertNoCompletedPredecessor(tx, booking);
     // Also guard replays/retries of replacements left by older versions. An
@@ -19,10 +56,10 @@ function createPaymentFlow({ db, bookings, Timestamp, provider, urlsFor, clock =
     const ref = bookings.bookingRef(bookingId), snap = await ref.get();
     if (!snap.exists || snap.data().ownerUid !== uid || !viaProvider(snap.data())) throw failure('not-found');
     let b = snap.data();
-    if (paymentCompleted(b)) return b;
+    if (paymentCompleted(b) && !b.closureDrainIncomplete) return b;
     // A paid sibling blocks another checkout, but must not hide this attempt's
     // late capture. Discovery uses the same bounded budget and receipt binding.
-    if (!closedUnpaid(b) && !(b.status === 'payment_pending' && b.holdExpiresAt?.toMillis() <= clock())) throw pendingVerification();
+    if (!b.closureDrainIncomplete && !closedUnpaid(b) && !(b.status === 'payment_pending' && b.holdExpiresAt?.toMillis() <= clock())) throw pendingVerification();
     if (b.paymentStatus !== 'failed' && b.initiationLeaseUntil?.toMillis() > clock()) throw pendingVerification();
     // A failed handshake with no delivered URL cannot have charged the customer.
     // A checkout that was delivered always needs its independently bound report.
@@ -32,28 +69,24 @@ function createPaymentFlow({ db, bookings, Timestamp, provider, urlsFor, clock =
       if (!provider.findTransactionIndexes || !provider.verifyTransaction || !lookupReady()) throw pendingVerification();
       b = await db.runTransaction(async tx => {
         const current = (await tx.get(ref)).data();
-        if (paymentCompleted(current)) throw failure('payment-already-completed');
+        if (paymentCompleted(current) && !current.closureDrainIncomplete) throw failure('payment-already-completed');
         const nowMs = clock(), windowStart = current.closureLookupWindowAt?.toMillis();
         const inWindow = Number.isFinite(windowStart) && nowMs - windowStart < CLOSURE_LOOKUP_WINDOW_MS;
         const count = inWindow ? current.closureLookups || 0 : 0;
-        if ((!closedUnpaid(current) && !(current.status === 'payment_pending' && current.holdExpiresAt?.toMillis() <= nowMs)) || current.initiationLeaseUntil?.toMillis() > nowMs || current.closureLookupNextAt?.toMillis() > nowMs || count >= MAX_CLOSURE_LOOKUPS) throw pendingVerification();
+        const total = current.closureLookupTotal ?? current.closureLookups ?? 0;
+        if ((!current.closureDrainIncomplete && !closedUnpaid(current) && !(current.status === 'payment_pending' && current.holdExpiresAt?.toMillis() <= nowMs)) || current.initiationLeaseUntil?.toMillis() > nowMs || current.closureLookupNextAt?.toMillis() > nowMs || count >= MAX_CLOSURE_LOOKUPS || total >= MAX_CLOSURE_LIFETIME_LOOKUPS) throw pendingVerification();
         // Independent of retry's lifetime limit. Failed/empty checks consume a
-        // slot too; the cooldown and hourly budget recover without a DB reset.
-        tx.update(ref, { closureLookups: count + 1, closureLookupWindowAt: Timestamp.fromMillis(inWindow ? windowStart : nowMs), closureLookupNextAt: Timestamp.fromMillis(nowMs + CLOSURE_LOOKUP_COOLDOWN_MS) });
+        // slot too. Recovery of saved indexes shares the cooldown/hour/lifetime
+        // limits, so unresolved rows cannot create an unlimited query path.
+        tx.update(ref, { closureLookups: count + 1, closureLookupTotal: total + 1, closureLookupWindowAt: Timestamp.fromMillis(inWindow ? windowStart : nowMs), closureLookupNextAt: Timestamp.fromMillis(nowMs + CLOSURE_LOOKUP_COOLDOWN_MS) });
         return current;
       });
-      let discovery;
-      try { discovery = await provider.findTransactionIndexes({ booking: b, nowMs: clock() }); }
-      catch { throw pendingVerification(); }
-      const indexes = discovery?.transactionIndexes;
-      if (discovery?.complete !== true || !Array.isArray(indexes) || indexes.length > 20 || new Set(indexes).size !== indexes.length || !indexes.every(index => Number.isSafeInteger(index) && index > 0 && index < 1e12)) throw pendingVerification();
-      for (const transactionIndex of indexes) {
-        let receipt;
-        try { receipt = await provider.verifyTransaction({ booking: b, transactionIndex }); }
+      let indexes = b.closurePendingIndexes?.slice(0, 20);
+      if (!indexes?.length) {
+        try { indexes = reportIndexes(await provider.findTransactionIndexes({ booking: b, nowMs: clock() })); }
         catch { throw pendingVerification(); }
-        if (receipt?.verified !== true || !['paid', 'decline'].includes(receipt.event)) throw pendingVerification();
-        b = await bookings.change(bookingId, receipt.event, 'provider:tranzila', receipt, clock());
       }
+      b = await drainReport(b, indexes);
       // Drain the report before returning: later captures need their own ledger
       // entries and duplicate review even after the first completes the payment.
       if (paymentCompleted(b)) return b;
@@ -89,6 +122,10 @@ function createPaymentFlow({ db, bookings, Timestamp, provider, urlsFor, clock =
     let booking;
     try { booking = await bookings.create(uid, key, data, clock(), { providerCheckout: true }); }
     catch (error) {
+      if (error.drainBookingIds?.length) {
+        for (const id of error.drainBookingIds) await verifyClosure(uid, id);
+        throw error;
+      }
       if (error.predecessorIds) {
         const verifiedPredecessors = {};
         for (const id of error.predecessorIds) {
@@ -103,6 +140,7 @@ function createPaymentFlow({ db, bookings, Timestamp, provider, urlsFor, clock =
         throw Object.assign(failure('booking-closed'), { replacementAllowed: true });
       } else throw error;
     }
+    if (booking.closureDrainIncomplete) await verifyClosure(uid, booking.bookingId);
     if (!paymentCompleted(booking) && booking.holdExpiresAt?.toMillis() <= clock()) {
       const previous = await verifyClosure(uid, booking.bookingId);
       if (paymentCompleted(previous)) throw failure('payment-already-completed');
@@ -166,6 +204,10 @@ function createPaymentFlow({ db, bookings, Timestamp, provider, urlsFor, clock =
     if (!snap.exists || snap.data().ownerUid !== uid || !viaProvider(snap.data())) throw Object.assign(new Error('not-found'), { status: 404 });
     const open = b => b.status === 'payment_pending' && b.paymentStatus === 'awaiting_payment' && b.holdExpiresAt?.toMillis() > clock();
     let b = snap.data();
+    if (b.closureDrainIncomplete) {
+      b = await verifyClosure(uid, bookingId);
+      if (paymentCompleted(b)) return { bookingId, status: b.status, paymentStatus: b.paymentStatus, applied: true };
+    }
     await db.runTransaction(tx => assertSafePredecessors(tx, b));
     if (!open(b)) throw failure('booking-closed');
     if ((b.paymentRetries || 0) >= MAX_PAYMENT_RETRIES) throw failure('payment-retry-limit');
@@ -181,19 +223,10 @@ function createPaymentFlow({ db, bookings, Timestamp, provider, urlsFor, clock =
     let discovery;
     try { discovery = await provider.findTransactionIndexes({ booking: b, nowMs: clock() }); }
     catch { throw pending(); }
-    const indexes = discovery?.transactionIndexes;
-    if (discovery?.complete !== true || !Array.isArray(indexes) || indexes.length > 20 || new Set(indexes).size !== indexes.length || !indexes.every(index => Number.isSafeInteger(index) && index > 0 && index < 1e12)) throw pending();
-    let declines = 0;
-    for (const transactionIndex of indexes) {
-      let receipt;
-      try { receipt = await provider.verifyTransaction({ booking: b, transactionIndex }); }
-      catch { throw pending(); }
-      if (receipt?.verified !== true || !['paid', 'decline'].includes(receipt.event)) throw pending();
-      const updated = await bookings.change(bookingId, receipt.event, 'provider:tranzila', receipt, clock());
-      if (receipt.event === 'decline') { declines++; continue; }
-      return { bookingId, status: updated.status, paymentStatus: updated.paymentStatus, applied: true };
-    }
-    if (!declines) throw pending();
+    const indexes = reportIndexes(discovery);
+    b = await drainReport(b, indexes);
+    if (paymentCompleted(b)) return { bookingId, status: b.status, paymentStatus: b.paymentStatus, applied: true };
+    if (!indexes.length) throw pending();
     const lease = crypto.randomUUID();
     await db.runTransaction(async tx => {
       const current = (await tx.get(ref)).data();

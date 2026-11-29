@@ -26,7 +26,7 @@ function createBookingService(db, Timestamp, { weeklyPolicy = APPROVED_WEEK_POLI
   async function assertNoCompletedPredecessor(tx, booking) {
     const matches = await tx.get(db.collection('bookings').where('ownerUid', '==', booking.ownerUid).where('requestFingerprint', '==', booking.requestFingerprint));
     const previous = matches.docs.map(doc => doc.data()).filter(b => b.bookingId !== booking.bookingId && viaProvider(b));
-    if (previous.some(paymentCompleted)) throw Object.assign(fault('payment-already-completed'), { status: 409 });
+    if (previous.some(paymentCompleted)) throw Object.assign(fault('payment-already-completed'), { status: 409, drainBookingIds: previous.filter(b => b.closureDrainIncomplete).map(b => b.bookingId) });
     return previous;
   }
   function jobs(tx, booking, revision, now, kinds = ['email', 'calendar']) {
@@ -165,6 +165,13 @@ function createBookingService(db, Timestamp, { weeklyPolicy = APPROVED_WEEK_POLI
           if (!paymentCompleted(b)) Object.assign(patch, { status: 'payment_review', paymentStatus: 'pending_review', capacityReserved: false });
         }
         for (const other of peers) {
+          // Legacy lifecycle/capacity cannot safely transition here. Keep the
+          // real receipt, link the sibling, disable reuse and request manual
+          // reconciliation without guessing how to release its counters.
+          if (!paymentCompleted(other) && (other.schemaVersion !== 2 || typeof other.capacityReserved !== 'boolean')) {
+            peerChanges.push({ booking: other, patch: { relatedPaymentBookings: related(other), paymentCapturedBy: id, paymentUrl: null, initiationLease: null, initiationLeaseUntil: null, paymentReconciliationRequired: true } });
+            continue;
+          }
           const peerPatch = paymentCompleted(other)
             ? { relatedPaymentBookings: related(other), additionalPaymentReview: true }
             : { ...(transition(other, 'cancel', nowMs) || {}), relatedPaymentBookings: related(other), paymentCapturedBy: id, paymentUrl: null, initiationLease: null, initiationLeaseUntil: null };
@@ -199,7 +206,7 @@ function createBookingService(db, Timestamp, { weeklyPolicy = APPROVED_WEEK_POLI
       if (release || reserve) tx.set(tr, { date: b.tourDate, currentRegistrations: current - release + reserve, updatedAt: now }, { merge: true });
       if (weeklyPatch) tx.set(weeklyRef, weeklyPatch, { merge: true });
       for (const other of peerChanges) {
-        const peerRevision = other.booking.revision + 1;
+        const peerRevision = Number.isInteger(other.booking.revision) ? other.booking.revision + 1 : 1;
         tx.update(bookingRef(other.booking.bookingId), { ...other.patch, revision: peerRevision, updatedAt: now });
         tx.create(db.doc(`bookingAudit/${other.booking.bookingId}-${peerRevision}`), { bookingId: other.booking.bookingId, event: 'related-payment-captured', actor, capturedBookingId: id, fromStatus: other.booking.status, toStatus: other.patch.status || other.booking.status, createdAt: now });
         if (other.patch.status || other.patch.paymentStatus) jobs(tx, { ...other.booking, ...other.patch }, peerRevision, now);
@@ -209,6 +216,8 @@ function createBookingService(db, Timestamp, { weeklyPolicy = APPROVED_WEEK_POLI
       // Verified money for a full tour: keep the payment record and alert the owner.
       if (patch.paymentReviewReason === 'overbooked-at-payment') tx.create(db.doc(`adminNotices/${id}-${revision}`), { type: 'overbooked-at-payment', bookingId: id, tourDate: b.tourDate, participants: b.participants, totalPrice: b.totalPrice, paymentMethod: b.paymentMethod, capacityCheckCode: room.code, status: 'open', createdAt: now, updatedAt: now });
       if (capturedPeers.length) tx.create(db.doc(`adminNotices/${id}-${revision}`), { type: 'duplicate-payment-across-attempts', bookingId: id, relatedBookingIds: capturedPeers.map(other => other.bookingId), refundBookingId: id, totalPrice: b.totalPrice, status: 'open', createdAt: now, updatedAt: now });
+      const legacyPeers = peerChanges.filter(other => other.patch.paymentReconciliationRequired);
+      if (legacyPeers.length) tx.create(db.doc(`adminNotices/${id}-${revision}-legacy-siblings`), { type: 'legacy-payment-sibling-reconciliation', bookingId: id, relatedBookingIds: legacyPeers.map(other => other.booking.bookingId), status: 'open', createdAt: now, updatedAt: now });
       // First real confirmation only. Pending requests, browser return parameters,
       // late captures under review, repeated callbacks and cancellation never send.
       if (b.status !== 'confirmed' && updated.status === 'confirmed') enqueueConfirmedBookingWhatsApp(tx, db, updated, now);

@@ -252,3 +252,113 @@ test('49-hour independently closed attempt that never issued a checkout permits 
   const next = await f.call('createPayment', { body: INPUT, key: 'f'.repeat(32) });
   assert.equal(next.statusCode, 201); assert.notEqual(next.body.bookingId, id);
 });
+
+const paidIndexes = (f, id) => [...f.db.data.values()]
+  .filter(v => v.bookingId === id && v.event === 'paid' && v.providerTransaction)
+  .map(v => v.providerTransaction.transactionIndex).sort();
+
+test('partial closure drain retains later captures and recovers after payment through status and either resubmission key', async () => {
+  for (const entry of ['status', 'original-key', 'new-key']) {
+    const f = fixture({ paymentConfig: lookupConfig });
+    const id = (await f.call('createPayment', { body: INPUT })).body.bookingId;
+    f.advance(49 * 3600000); await f.api.expirePaymentHolds();
+    f.record(id, 42); f.record(id, 43, { cancelfdid: 1 }); f.record(id, 44);
+    const first = await f.call('paymentStatus', { method: 'GET', query: { id } });
+    assert.equal(first.statusCode, 503);
+    assert.deepEqual(paidIndexes(f, id), ['42', '44']);
+    assert.equal(f.booking(id).additionalPaymentReview, true);
+    assert.equal(f.booking(id).closureDrainIncomplete, true);
+    f.record(id, 43); f.advance(60000);
+    const result = entry === 'status'
+      ? await f.call('paymentStatus', { method: 'GET', query: { id } })
+      : await f.call('createPayment', { body: INPUT, key: entry === 'original-key' ? KEY : 'f'.repeat(32) });
+    assert.equal(result.statusCode, entry === 'status' ? 200 : 409);
+    if (entry !== 'status') assert.equal(result.body.error, 'payment-already-completed');
+    assert.deepEqual(paidIndexes(f, id), ['42', '43', '44']);
+    assert.equal(f.booking(id).closureDrainIncomplete, false);
+    assert.equal(f.requests.filter(r => r.url.includes('handshake')).length, 1);
+  }
+});
+
+test('retry drains both captures before returning the final duplicate-review state', async () => {
+  const f = fixture({ paymentConfig: lookupConfig });
+  const id = (await f.call('createPayment', { body: INPUT })).body.bookingId;
+  f.record(id, 41, { processor_response_code: '033' }); f.record(id, 42); f.record(id, 43);
+  const result = await f.call('createPayment', { body: { retryBookingId: id } });
+  assert.equal(result.statusCode, 200);
+  assert.equal(result.body.applied, true);
+  assert.deepEqual(paidIndexes(f, id), ['42', '43']);
+  assert.equal(f.booking(id).additionalPaymentReview, true);
+  assert.equal(f.booking(id).paymentReviewReason, 'multiple-approved-transactions');
+  assert.equal(f.requests.filter(r => r.url.includes('handshake')).length, 1);
+});
+
+test('retry keeps processing after an unverifiable row and status recovers it while already paid and still open', async () => {
+  const f = fixture({ paymentConfig: lookupConfig });
+  const id = (await f.call('createPayment', { body: INPUT })).body.bookingId;
+  f.record(id, 41, { amount: 1 }); f.record(id, 42); f.record(id, 43);
+  assert.equal((await f.call('createPayment', { body: { retryBookingId: id } })).statusCode, 503);
+  assert.deepEqual(paidIndexes(f, id), ['42', '43']);
+  assert.equal(f.booking(id).closureDrainIncomplete, true);
+  f.record(id, 41); f.advance(60000);
+  const result = await f.call('paymentStatus', { method: 'GET', query: { id } });
+  assert.equal(result.statusCode, 200);
+  assert.equal(result.body.additionalPaymentReview, true);
+  assert.deepEqual(paidIndexes(f, id), ['41', '42', '43']);
+  assert.equal(f.booking(id).closureDrainIncomplete, false);
+});
+
+test('delivered checkout stays verification-pending after expiry and empty complete reports never authorize replacement', async () => {
+  const f = fixture({ paymentConfig: lookupConfig });
+  const id = (await f.call('createPayment', { body: INPUT })).body.bookingId;
+  f.advance(49 * 3600000); await f.api.expirePaymentHolds();
+  for (const entry of ['status', 'original-key', 'new-key']) {
+    const result = entry === 'status'
+      ? await f.call('paymentStatus', { method: 'GET', query: { id } })
+      : await f.call('createPayment', { body: INPUT, key: entry === 'original-key' ? KEY : 'f'.repeat(32) });
+    assert.equal(result.statusCode, 503);
+    assert.equal(result.body.error, 'payment-verification-pending');
+    assert.equal(result.body.replacementAllowed, undefined);
+    assert.equal(result.body.paymentUrl, undefined);
+    f.advance(60000);
+  }
+  assert.equal(f.requests.filter(r => r.url.includes('handshake')).length, 1);
+});
+
+test('closure lifetime cap survives hourly resets and still accepts a later webhook capture', async () => {
+  const f = fixture({ paymentConfig: lookupConfig });
+  const id = (await f.call('createPayment', { body: INPUT })).body.bookingId;
+  f.advance(16 * 60000); await f.api.expirePaymentHolds();
+  for (let i = 0; i < 30; i++) {
+    assert.equal((await f.call('paymentStatus', { method: 'GET', query: { id } })).statusCode, 503);
+    f.advance(3600000);
+  }
+  const before = reports(f).length;
+  for (let i = 0; i < 3; i++) {
+    assert.equal((await f.call('paymentStatus', { method: 'GET', query: { id } })).statusCode, 503);
+    f.advance(24 * 3600000);
+  }
+  assert.equal(reports(f).length, before);
+  f.record(id);
+  assert.equal((await f.call('tranzilaWebhook', { query: { id }, body: { index: 42 } })).statusCode, 200);
+  assert.deepEqual(paidIndexes(f, id), ['42']);
+  assert.equal((await f.call('paymentStatus', { method: 'GET', query: { id } })).body.paymentStatus, 'pending_review');
+});
+
+test('legacy unpaid sibling is linked and flagged without aborting the real capture or changing its unknown hold', async () => {
+  const f = fixture({ paymentConfig: lookupConfig });
+  const id = (await f.call('createPayment', { body: INPUT })).body.bookingId;
+  const sibling = legacyReplacement(f, id, 'f'.repeat(32), { schemaVersion: 1, capacityReserved: true });
+  f.db.data.set(f.bookings.tourRef(INPUT.tourDate).path, { currentRegistrations: 2 });
+  f.record(id);
+  assert.equal((await f.call('tranzilaWebhook', { query: { id }, body: { index: 42 } })).statusCode, 200);
+  assert.deepEqual(paidIndexes(f, id), ['42']);
+  assert.ok(f.booking(id).relatedPaymentBookings.includes(sibling));
+  assert.ok(f.booking(sibling).relatedPaymentBookings.includes(id));
+  assert.equal(f.booking(sibling).paymentCapturedBy, id);
+  assert.equal(f.booking(sibling).paymentReconciliationRequired, true);
+  assert.equal(f.booking(sibling).capacityReserved, true);
+  assert.equal(f.booking(sibling).paymentUrl, null);
+  assert.ok([...f.db.data.entries()].some(([p, v]) => p.startsWith('adminNotices/') && v.type === 'legacy-payment-sibling-reconciliation' && v.relatedBookingIds.includes(sibling)));
+  assert.equal((await f.call('createPayment', { body: INPUT, key: 'f'.repeat(32) })).statusCode, 409);
+});
