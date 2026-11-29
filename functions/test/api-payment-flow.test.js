@@ -40,7 +40,8 @@ test('a late capture blocks an issued replacement key on the server without anot
     const id = (await f.call(endpoint, { body: INPUT })).body.bookingId;
     f.advance(16 * 60000); await f.api.expirePaymentHolds();
     const closed = await f.call('paymentStatus', { method: 'GET', query: { id } });
-    assert.equal(closed.body.replacementAllowed, true);
+    assert.equal(closed.statusCode, 503);
+    assert.equal(closed.body.replacementAllowed, undefined);
     f.record(id);
     assert.equal((await f.call('tranzilaWebhook', { query: { id }, body: { index: 42 } })).body.paymentStatus, 'pending_review');
     const result = await f.call(endpoint, { body: INPUT, key: 'f'.repeat(32) });
@@ -64,20 +65,20 @@ test('paid predecessors, including cancelled paid bookings, block a new key befo
   }
 });
 
-test('verified unpaid closure still allows a new key and attempt, then a predecessor capture blocks replay and retry', async () => {
+test('a failed handshake that never issued a checkout still allows a new key and attempt', async () => {
   const f = fixture({ paymentConfig: lookupConfig });
-  const first = (await f.call('createPayment', { body: INPUT })).body;
-  f.advance(16 * 60000); await f.api.expirePaymentHolds();
+  f.failHandshake();
+  assert.equal((await f.call('createPayment', { body: INPUT })).statusCode, 503);
+  const first = [...f.db.data.values()].find(b => b.bookingId && b.requestFingerprint);
+  assert.equal(first.paymentStatus, 'failed');
+  assert.equal(first.paymentUrl, undefined); assert.equal(first.paymentTerminal, undefined);
+  const closed = await f.call('paymentStatus', { method: 'GET', query: { id: first.bookingId } });
+  assert.equal(closed.body.replacementAllowed, true);
+  f.failHandshake(false);
   const replacement = await f.call('createPayment', { body: INPUT, key: 'f'.repeat(32) });
   assert.equal(replacement.statusCode, 201);
   assert.notEqual(replacement.body.bookingId, first.bookingId);
-  f.record(first.bookingId);
-  await f.call('tranzilaWebhook', { query: { id: first.bookingId }, body: { index: 42 } });
-  for (const body of [INPUT, { retryBookingId: replacement.body.bookingId }]) {
-    const result = await f.call('createPayment', { body, key: 'f'.repeat(32) });
-    assert.equal(result.statusCode, 409);
-    assert.equal(result.body.error, 'payment-already-completed');
-  }
+  assert.deepEqual(f.booking(replacement.body.bookingId).paymentPredecessors, [first.bookingId]);
   assert.equal(f.requests.filter(r => r.url.includes('handshake')).length, 2);
 });
 

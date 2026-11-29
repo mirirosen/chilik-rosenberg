@@ -5,12 +5,22 @@ const failure = code => Object.assign(new Error(code), { status: 409 });
 const pendingVerification = () => Object.assign(new Error('payment-verification-pending'), { status: 503 });
 const MAX_PAYMENT_RETRIES = 5;
 const MAX_PAYMENT_LOOKUPS = 10;
+const CLOSURE_LOOKUP_COOLDOWN_MS = 60000;
+const CLOSURE_LOOKUP_WINDOW_MS = 3600000;
+const MAX_CLOSURE_LOOKUPS = 10;
 function createPaymentFlow({ db, bookings, Timestamp, provider, urlsFor, clock = Date.now }) {
+  async function assertSafePredecessors(tx, booking) {
+    const previous = await bookings.assertNoCompletedPredecessor(tx, booking);
+    // Also guard replays/retries of replacements left by older versions. An
+    // existing replacement record is not proof its delivered predecessor closed.
+    if (previous.some(b => !closedUnpaid(b) || b.paymentUrl || b.paymentTerminal)) throw pendingVerification();
+  }
   async function verifyClosure(uid, bookingId) {
     const ref = bookings.bookingRef(bookingId), snap = await ref.get();
     if (!snap.exists || snap.data().ownerUid !== uid || !viaProvider(snap.data())) throw failure('not-found');
     let b = snap.data();
     if (paymentCompleted(b)) return b;
+    await db.runTransaction(tx => bookings.assertNoCompletedPredecessor(tx, b));
     if (!closedUnpaid(b) && !(b.status === 'payment_pending' && b.holdExpiresAt?.toMillis() <= clock())) throw pendingVerification();
     if (b.paymentStatus !== 'failed' && b.initiationLeaseUntil?.toMillis() > clock()) throw pendingVerification();
     // A failed handshake with no delivered URL cannot have charged the customer.
@@ -19,11 +29,17 @@ function createPaymentFlow({ db, bookings, Timestamp, provider, urlsFor, clock =
       if (b.paymentUrl || b.paymentStatus === 'awaiting_payment') throw pendingVerification();
     } else {
       if (!provider.findTransactionIndexes || !provider.verifyTransaction || !lookupReady()) throw pendingVerification();
-      await db.runTransaction(async tx => {
+      b = await db.runTransaction(async tx => {
         const current = (await tx.get(ref)).data();
         if (paymentCompleted(current)) throw failure('payment-already-completed');
-        if ((current.paymentLookups || 0) >= MAX_PAYMENT_LOOKUPS) throw pendingVerification();
-        tx.update(ref, { paymentLookups: (current.paymentLookups || 0) + 1 });
+        const nowMs = clock(), windowStart = current.closureLookupWindowAt?.toMillis();
+        const inWindow = Number.isFinite(windowStart) && nowMs - windowStart < CLOSURE_LOOKUP_WINDOW_MS;
+        const count = inWindow ? current.closureLookups || 0 : 0;
+        if ((!closedUnpaid(current) && !(current.status === 'payment_pending' && current.holdExpiresAt?.toMillis() <= nowMs)) || current.initiationLeaseUntil?.toMillis() > nowMs || current.closureLookupNextAt?.toMillis() > nowMs || count >= MAX_CLOSURE_LOOKUPS) throw pendingVerification();
+        // Independent of retry's lifetime limit. Failed/empty checks consume a
+        // slot too; the cooldown and hourly budget recover without a DB reset.
+        tx.update(ref, { closureLookups: count + 1, closureLookupWindowAt: Timestamp.fromMillis(inWindow ? windowStart : nowMs), closureLookupNextAt: Timestamp.fromMillis(nowMs + CLOSURE_LOOKUP_COOLDOWN_MS) });
+        return current;
       });
       let discovery;
       try { discovery = await provider.findTransactionIndexes({ booking: b, nowMs: clock() }); }
@@ -38,9 +54,13 @@ function createPaymentFlow({ db, bookings, Timestamp, provider, urlsFor, clock =
         const updated = await bookings.change(bookingId, receipt.event, 'provider:tranzila', receipt, clock());
         if (receipt.event === 'paid') return updated;
       }
+      // `complete` proves pagination only. Neither an empty report nor declines
+      // revoke a delivered hosted checkout or rule out an unreported capture.
+      // This adapter has no independently verified close/void/finality API;
+      // retain the key until a real capture can be applied or resolved manually.
+      throw pendingVerification();
     }
-    // The deadline alone is insufficient: close the unpaid booking only after a
-    // complete lookup found no capture. A racing capture wins this transition.
+    // Only a checkout never issued to the customer is independently safe here.
     if (!closedUnpaid(b)) await bookings.change(bookingId, 'expire', 'system:expiry', null, clock());
     return db.runTransaction(async tx => {
       b = (await tx.get(ref)).data();
@@ -86,7 +106,7 @@ function createPaymentFlow({ db, bookings, Timestamp, provider, urlsFor, clock =
     const ref = bookings.bookingRef(booking.bookingId), lease = crypto.randomUUID();
     const state = await db.runTransaction(async tx => {
       const snap = await tx.get(ref), b = snap.data();
-      await bookings.assertNoCompletedPredecessor(tx, b);
+      await assertSafePredecessors(tx, b);
       // A replay after a capture must never be mistaken for an expired attempt
       // that the browser may replace with a new idempotency key.
       if (['paid', 'pending_review'].includes(b.paymentStatus) || b.status === 'payment_review') throw failure('payment-already-completed');
@@ -101,7 +121,7 @@ function createPaymentFlow({ db, bookings, Timestamp, provider, urlsFor, clock =
       const checkout = await provider.createCheckout({ booking, urls: urlsFor(booking.bookingId) });
       await db.runTransaction(async tx => {
         const b = (await tx.get(ref)).data();
-        await bookings.assertNoCompletedPredecessor(tx, b);
+        await assertSafePredecessors(tx, b);
         if (b.initiationLease !== lease || b.paymentStatus !== 'creating' || b.status !== 'payment_pending' || b.holdExpiresAt.toMillis() <= clock()) throw failure('booking-closed');
         const terminal = checkout.paymentTerminal;
         const jobRef = /^[a-zA-Z0-9_-]+$/.test(terminal || '') ? db.doc(`paymentReconciliation/${booking.bookingId}`) : null;
@@ -141,14 +161,14 @@ function createPaymentFlow({ db, bookings, Timestamp, provider, urlsFor, clock =
     if (!snap.exists || snap.data().ownerUid !== uid || !viaProvider(snap.data())) throw Object.assign(new Error('not-found'), { status: 404 });
     const open = b => b.status === 'payment_pending' && b.paymentStatus === 'awaiting_payment' && b.holdExpiresAt?.toMillis() > clock();
     let b = snap.data();
-    await db.runTransaction(tx => bookings.assertNoCompletedPredecessor(tx, b));
+    await db.runTransaction(tx => assertSafePredecessors(tx, b));
     if (!open(b)) throw failure('booking-closed');
     if ((b.paymentRetries || 0) >= MAX_PAYMENT_RETRIES) throw failure('payment-retry-limit');
     const pending = () => Object.assign(new Error('payment-verification-pending'), { status: 503 });
     if (!b.paymentTerminal || !provider.findTransactionIndexes || !lookupReady()) throw pending();
     await db.runTransaction(async tx => {
       const current = (await tx.get(ref)).data();
-      await bookings.assertNoCompletedPredecessor(tx, current);
+      await assertSafePredecessors(tx, current);
       if (!open(current)) throw failure('booking-closed');
       if ((current.paymentLookups || 0) >= MAX_PAYMENT_LOOKUPS) throw failure('payment-retry-limit');
       tx.update(ref, { paymentLookups: (current.paymentLookups || 0) + 1 });
@@ -172,7 +192,7 @@ function createPaymentFlow({ db, bookings, Timestamp, provider, urlsFor, clock =
     const lease = crypto.randomUUID();
     await db.runTransaction(async tx => {
       const current = (await tx.get(ref)).data();
-      await bookings.assertNoCompletedPredecessor(tx, current);
+      await assertSafePredecessors(tx, current);
       if (!open(current)) throw failure('booking-closed');
       if (current.initiationLeaseUntil?.toMillis() > clock()) throw failure('payment-initiation-in-progress');
       tx.update(ref, { initiationLease: lease, initiationLeaseUntil: Timestamp.fromMillis(clock() + 120000) });
@@ -188,7 +208,7 @@ function createPaymentFlow({ db, bookings, Timestamp, provider, urlsFor, clock =
     }
     await db.runTransaction(async tx => {
       b = (await tx.get(ref)).data();
-      await bookings.assertNoCompletedPredecessor(tx, b);
+      await assertSafePredecessors(tx, b);
       if (b.initiationLease !== lease || !open(b) || (b.paymentTerminal && b.paymentTerminal !== checkout.paymentTerminal)) throw failure('booking-closed');
       const now = clock();
       // A new checkout window for the same unreserved booking (no seat is held).

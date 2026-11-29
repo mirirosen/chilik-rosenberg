@@ -56,10 +56,10 @@ test('stale initiator cannot cancel checkout issued under a newer lease', async 
   assert.equal(db.data.get(bookings.tourRef(input.tourDate).path)?.currentRegistrations ?? 0, 0);
 });
 
-test('closure authorizes rotation only after a complete independently verified unpaid report', async () => {
+test('delivered checkouts cannot authorize rotation from complete reports, declines or unknown reports', async () => {
   const cases = [
-    [{}, true], // A complete empty report for an actually cancelled checkout.
-    [{ async findTransactionIndexes() { return { complete: true, transactionIndexes: [1] }; } }, true],
+    [{}, false], // Complete pagination is not settlement finality.
+    [{ async findTransactionIndexes() { return { complete: true, transactionIndexes: [1] }; } }, false],
     [{ assertLookupReady() { throw new Error('disabled'); } }, false],
     [{ async findTransactionIndexes() { throw new Error('timeout'); } }, false],
     [{ async findTransactionIndexes() { return { complete: false, transactionIndexes: [] }; } }, false],
@@ -85,7 +85,7 @@ test('closure authorizes rotation only after a complete independently verified u
   }
 });
 
-test('a predecessor capture during replacement handshake prevents delivery of the new checkout', async () => {
+test('a predecessor that could capture during handshake prevents even starting the replacement handshake', async () => {
   let s, originalId, calls = 0;
   s = setup({ assertReady() {}, assertLookupReady() {},
     async findTransactionIndexes() { return { complete: true, transactionIndexes: [] }; },
@@ -98,10 +98,19 @@ test('a predecessor capture during replacement handshake prevents delivery of th
   });
   originalId = (await s.flow.create('u', 'a'.repeat(32), input)).bookingId;
   await s.bookings.change(originalId, 'cancel', 'admin', null, NOW);
-  await assert.rejects(s.flow.create('u', 'b'.repeat(32), input), /payment-already-completed/);
+  // Existing replacement created under the previous empty-report rule, whose
+  // handshake has not completed yet. New replacement creation is now refused.
+  const original = (await s.bookings.bookingRef(originalId).get()).data();
+  await s.bookings.create('u', 'b'.repeat(32), { ...input, paymentMethod: 'credit' }, NOW, { providerCheckout: true, verifiedPredecessors: { [originalId]: original.revision } });
+  await assert.rejects(s.flow.create('u', 'b'.repeat(32), input), /payment-verification-pending/);
+  assert.equal(calls, 1);
+  // The report-visible capture can still arrive after refusal; preserve it and
+  // cancel the legacy replacement without delivering a second payable URL.
+  await s.flow.notify({ bookingId: originalId, transactionIndex: 9 });
   const replacement = [...s.db.data.values()].find(b => b.paymentPredecessors?.includes(originalId));
   assert.ok(replacement);
-  assert.equal(replacement.paymentUrl, undefined);
-  assert.equal(replacement.paymentStatus, 'failed');
+  assert.equal(replacement.paymentUrl, null);
+  assert.equal(replacement.paymentStatus, 'cancelled');
+  assert.equal(replacement.paymentCapturedBy, originalId);
   assert.equal(s.db.data.get(s.bookings.bookingRef(originalId).path).paymentStatus, 'pending_review');
 });

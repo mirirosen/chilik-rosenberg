@@ -75,7 +75,9 @@ function createTranzilaAdapter({ config = {}, fetchImpl = global.fetch, clock = 
     assertLookupReady();
     if (!/^BK-[a-f0-9]{24}$/.test(booking.bookingId || '') || booking.paymentTerminal !== config.terminal) throw fail('invalid-booking-reference');
     const createdMs = booking.createdAt?.toMillis();
-    if (!Number.isFinite(createdMs) || !Number.isFinite(nowMs) || createdMs > nowMs || nowMs - createdMs > 48 * 3600000) throw fail('provider-lookup-window-invalid');
+    if (!Number.isFinite(createdMs) || !Number.isFinite(nowMs) || createdMs > nowMs) throw fail('provider-lookup-window-invalid');
+    // Old orders still need capture recovery. Request/row/page caps below bound
+    // the query work; booking age is not evidence about payment or closure.
     if (config.orderLookupMode === 'bounded-date-scan') return boundedDateScan(booking, createdMs, nowMs);
     // Inclusive date ranges, padded by one day at both ends, avoid assuming the
     // merchant's report timezone. Only the exact configured order filter is used.

@@ -109,6 +109,15 @@ function connectOfflineApi(f) {
   return transport;
 }
 const cardBooking = { ...booking, paymentMethod: 'credit' };
+async function failedCheckout(f, s, key) {
+  f.failHandshake();
+  await expect(s.createCreditPayment(cardBooking, key)).rejects.toThrow('payment-provider-unavailable');
+  const first = [...f.db.data.values()].find(b => b.bookingId && b.requestFingerprint);
+  expect(first.paymentStatus).toBe('failed');
+  expect(first.paymentUrl).toBeUndefined(); expect(first.paymentTerminal).toBeUndefined();
+  f.failHandshake(false);
+  return first;
+}
 it('a delayed capture across expiry keeps the original key and never opens a second checkout', async () => {
   const f = offlineSystem(); connectOfflineApi(f); const s = await service();
   const key = await s.makeIdempotencyKey(cardBooking), first = await s.createCreditPayment(cardBooking, key);
@@ -118,13 +127,13 @@ it('a delayed capture across expiry keeps the original key and never opens a sec
   expect([...f.db.data.keys()].filter(path => path.startsWith('bookings/'))).toHaveLength(1);
   expect(f.requests.filter(r => r.url.includes('handshake'))).toHaveLength(1);
 });
-it('expiry status -> rotated key -> verified late capture -> status -> identical resubmit blocks the replacement', async () => {
+it('empty expiry report keeps the key, then a verified late capture blocks identical resubmission', async () => {
   const f = offlineSystem(); connectOfflineApi(f); const s = await service();
   const key = await s.makeIdempotencyKey(cardBooking), first = await s.createCreditPayment(cardBooking, key);
   f.advance(16 * 60000); await f.api.expirePaymentHolds();
-  await s.getPaymentStatus(first.bookingId);
+  await expect(s.getPaymentStatus(first.bookingId)).rejects.toThrow('payment-verification-pending');
   const replacementKey = await s.makeIdempotencyKey(cardBooking);
-  expect(replacementKey).not.toBe(key);
+  expect(replacementKey).toBe(key);
   f.record(first.bookingId);
   await f.call('tranzilaWebhook', { query: { id: first.bookingId }, body: { index: 42 } });
   expect(await s.getPaymentStatus(first.bookingId)).toMatchObject({ paymentStatus: 'pending_review' });
@@ -152,27 +161,26 @@ it('expired checkout with unavailable verification keeps its key through status 
   expect(f.requests.filter(r => r.url.includes('handshake'))).toHaveLength(1);
   expect([...f.db.data.keys()].filter(path => path.startsWith('bookings/'))).toHaveLength(1);
 });
-it('same-tab identical resubmission after confirmed expiry opens a new key and booking; old refreshes cannot rotate it again', async () => {
+it('same-tab identical resubmission after a failed handshake opens a new key and booking; old refreshes cannot rotate it again', async () => {
   const f = offlineSystem(); connectOfflineApi(f); const s = await service();
   const firstKey = await s.makeIdempotencyKey(cardBooking);
-  const first = await s.createCreditPayment(cardBooking, firstKey);
-  f.advance(16 * 60000); await f.api.expirePaymentHolds();
-  expect(await s.getPaymentStatus(first.bookingId)).toMatchObject({ status: 'cancelled', paymentStatus: 'expired' });
+  const first = await failedCheckout(f, s, firstKey);
+  expect(await s.getPaymentStatus(first.bookingId)).toMatchObject({ status: 'cancelled', paymentStatus: 'failed', replacementAllowed: true });
+  const next = await s.createCreditPayment(cardBooking, firstKey);
   const nextKey = await s.makeIdempotencyKey(cardBooking);
   expect(nextKey).not.toBe(firstKey);
-  const next = await s.createCreditPayment(cardBooking, nextKey);
   expect(next.bookingId).not.toBe(first.bookingId);
   await s.getPaymentStatus(first.bookingId);
   expect(await s.makeIdempotencyKey(cardBooking)).toBe(nextKey);
   expect([...f.db.data.keys()].filter(path => path.startsWith('bookings/'))).toHaveLength(2);
   expect(f.booking(next.bookingId).paymentStatus).toBe('awaiting_payment');
 });
-it.each(['createCreditPayment', 'createBooking'])('%s recovers from booking-closed once when the client has not seen expiry', async method => {
+it.each(['createCreditPayment', 'createBooking'])('%s recovers from independently safe booking-closed once without a status lookup', async method => {
   const f = offlineSystem(); connectOfflineApi(f); const s = await service();
   const form = method === 'createBooking' ? { ...booking, paymentMethod: 'bank_transfer' } : cardBooking;
-  const key = await s.makeIdempotencyKey(form), first = await s[method](form, key);
+  const key = await s.makeIdempotencyKey(form), first = method === 'createCreditPayment'
+    ? await failedCheckout(f, s, key) : await s[method](form, key);
   if (method === 'createBooking') await f.bookings.change(first.bookingId, 'cancel', 'admin');
-  else { f.advance(16 * 60000); await f.api.expirePaymentHolds(); }
   fetch.mockClear();
   const recovered = await s[method](form, key);
   expect(recovered.bookingId).not.toBe(first.bookingId);
@@ -247,8 +255,8 @@ it('a replay after a capture or payment review keeps its key and cannot open ano
 });
 it('concurrent booking-closed recoveries converge on a single replacement booking', async () => {
   const s = await service(), f = offlineSystem(); connectOfflineApi(f);
-  const key = await s.makeIdempotencyKey(cardBooking), first = await s.createCreditPayment(cardBooking, key);
-  f.advance(16 * 60000); await f.api.expirePaymentHolds();
+  const key = await s.makeIdempotencyKey(cardBooking);
+  await failedCheckout(f, s, key);
   const results = await Promise.allSettled([s.createCreditPayment(cardBooking, key), s.createCreditPayment(cardBooking, key)]);
   expect(results.some(result => result.status === 'fulfilled')).toBe(true);
   for (const result of results.filter(result => result.status === 'rejected')) expect(result.reason.message).toBe('payment-initiation-in-progress');

@@ -23,13 +23,22 @@ test('empty complete report is distinct from malformed, partial, unstable and un
   for(const report of [{transactions:[]},{total:'2',rows:1,transactions:[row(1)]},{total:'1',rows:1,transactions:[{...row(1),child_terminal:'other'}]},{total:'1',rows:1,transactions:[{...row(1),user_defined_20:'other-order'}]},{total:'1',rows:2,transactions:[row(1)]},{total:'21',rows:0,transactions:[]},{total:'1',rows:1,transactions:[row(0)]},{total:'1',rows:1,transactions:[row(1)],error_code:7}]) await assert.rejects(adapter(()=>report).findTransactionIndexes({booking}),/lookup-incomplete/);
   await assert.rejects(adapter((_url,body)=>body.page===1?{total:11,rows:10,transactions:Array.from({length:10},(_,i)=>row(i+1))}:{total:12,rows:1,transactions:[row(11)]}).findTransactionIndexes({booking}),/lookup-incomplete/);
 });
-test('lookup remains blocked without merchant lookup contract, terminal binding or bounded creation time',async()=>{
+test('lookup remains blocked without merchant lookup contract, terminal binding or valid creation time',async()=>{
   let calls=0;
   const disabled=createTranzilaAdapter({config:{...config,orderLookupVerified:false},fetchImpl:async()=>{calls++;}});
   await assert.rejects(disabled.findTransactionIndexes({booking}),/not-configured/); assert.equal(calls,0);
   const p=adapter(()=>{calls++;return {};});
   await assert.rejects(p.findTransactionIndexes({booking:{...booking,paymentTerminal:'other'}}),/invalid-booking-reference/);
-  await assert.rejects(p.findTransactionIndexes({booking:{...booking,createdAt:{toMillis:()=>NOW-49*3600000}}}),/window-invalid/); assert.equal(calls,0);
+  for (const createdMs of [NaN, Infinity, NOW + 1]) await assert.rejects(p.findTransactionIndexes({booking:{...booking,createdAt:{toMillis:()=>createdMs}}}),/window-invalid/); assert.equal(calls,0);
+});
+test('49-hour orders remain searchable with the same exact binding and result caps',async()=>{
+  const requests=[];
+  const p=adapter((_url,body)=>{requests.push(body); return {total:1,rows:1,transactions:[row(1)]};});
+  assert.deepEqual(await p.findTransactionIndexes({booking:{...booking,createdAt:{toMillis:()=>NOW-49*3600000}}}),{complete:true,transactionIndexes:[1]});
+  assert.equal(requests[0].transaction_start_date,'2026-10-02');
+  assert.equal(requests[0].transaction_end_date,'2026-10-06');
+  assert.deepEqual(requests[0].ufields,[{name:'order_ref',operator:'equals',value:booking.bookingId}]);
+  await assert.rejects(adapter(()=>({total:21,rows:0,transactions:[]})).findTransactionIndexes({booking:{...booking,createdAt:{toMillis:()=>NOW-49*3600000}}}),/lookup-incomplete/);
 });
 test('single transaction report cannot authenticate an error payload with a matching-looking row',async()=>{
   await assert.rejects(adapter(()=>({error_code:9,transactions:[{...row(1),amount:500,currency:'1',processor_response_code:'000',txn_payment_method:'CC',txn_type:'FIXTURE_CAPTURE',tranmode:'FIXTURE_MODE',transtatus:1,cancelfdid:null,cancelfdnumber:null}]})).verifyTransaction({booking,transactionIndex:1}),/verification-pending/);

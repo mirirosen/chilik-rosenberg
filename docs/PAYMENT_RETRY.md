@@ -58,10 +58,14 @@ booking records, notification jobs and logs.
 ## A new submission after closure
 
 The browser binds a successful create's booking ID to the existing owner-bound,
-hashed form fingerprint. A successful status lookup that confirms an unpaid
-cancelled, expired or failed booking replaces that fingerprint's key. A subsequent
-identical form submission opens a new booking. An old status refresh cannot rotate
-the replacement key again.
+hashed form fingerprint. Only explicit server `replacementAllowed: true` proof
+permits rotation. Local cancellation, the 15-minute deadline, verified declines,
+and an empty complete report do **not** prove settlement finality for a delivered
+checkout. `complete` means that report's pagination is complete. The integration
+has no verified hosted-checkout revocation or settlement-finality operation, so a
+delivered checkout remains `payment-verification-pending` when no capture is found.
+An attempt whose handshake failed without issuing any URL or terminal binding can
+still open a new same-tab key. An old status refresh cannot rotate it again.
 
 If the client has not seen closure (including older stored keys without the new
 booking-ID binding), HTTP 409 `booking-closed` rotates the key and retries create
@@ -72,7 +76,24 @@ booking. Paid and payment-review bookings retain their key; create replays retur
 `payment-already-completed`, preventing the closure recovery from making another booking.
 The demo service follows the same closure/key-retention behavior.
 
-## Report lag (closed for an empty report)
+## Closure verification limits and historical reports
+
+Closure verification uses a separate transactional budget: at most one discovery
+per minute and ten per hour for each booking, shared by status, original-key
+resubmission and replacement-key submission. Empty/failed checks consume slots.
+The budget recovers after cooldown/window reset; spending retry's ten lifetime
+`paymentLookups` cannot disable later closure verification. Each discovery retains
+the existing row and pagination caps and independently verifies possible receipts.
+
+Historical reports are no longer rejected solely because a booking is older than
+48 hours. Both lookup modes retain their request/page/result limits, order and
+terminal binding, and receipt verification. An old date or empty historical report
+still does not establish finality. Safe never-issued attempts can recover at 49
+hours too; delivered unpaid attempts need independently proven closure before
+replacement could safely be enabled. Adding that provider capability remains
+outside this patch; elapsed time is not substituted for such proof.
+
+## Report lag and linked captures
 
 Tranzila's report may not yet list a capture made seconds before the retry. An empty report is
 now refused with `payment-verification-pending`, so it no longer opens a second checkout. If a
@@ -80,8 +101,20 @@ second capture ever does happen (e.g. the old checkout page is also paid), it is
 `additionalPaymentReview` by the booking service, recorded and never lost, and the owner
 refunds it by hand. `reconcilePayments` also picks up late captures.
 
+New-key checkout creation, replay and retry also refuse unresolved delivered
+predecessors, including replacement records left by earlier code. Every verified
+capture uses one atomic transaction to link matching owner/fingerprint bookings
+and cancel unpaid sibling attempts, releasing any legacy daily/weekly holds. A
+second booking's capture is retained in the private receipt ledger with
+`pending_review`, `refundStatus: manual_review_required`, linked booking IDs and an
+open `duplicate-payment-across-attempts` admin notice. It cannot reserve a second
+set of seats. Duplicate callbacks remain idempotent. These local cancellations
+cannot revoke an older hosted checkout; if it captures later its money is also
+recorded for manual refund review. This patch performs no provider voids/refunds.
+
 **To confirm before relying on the retry:** this rule depends on Tranzila's report listing the
 declined transaction as a row. Make one real declined attempt on the live terminal and check
 that the order lookup returns that row with a non-`000` `processor_response_code`. If the
 report omits declined rows, every retry will be refused with `payment-verification-pending`
-(fail-safe: the customer waits for the 15-minute window instead of being double-charged).
+(fail-safe: the customer retains the existing key pending verification; expiry alone
+does not authorize a second payable checkout).

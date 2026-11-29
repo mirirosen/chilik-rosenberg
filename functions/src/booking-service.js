@@ -89,10 +89,16 @@ function createBookingService(db, Timestamp, { weeklyPolicy = APPROVED_WEEK_POLI
         if (!guards.initiationLease) throw fault('invalid-initiation-lease');
         if (b.initiationLease !== guards.initiationLease || b.paymentStatus !== 'creating') return b;
       }
-      // Payment confirmation of an unreserved booking may reserve its seats now.
-      const mayReserve = ['confirm', 'paid'].includes(event) && b.capacityReserved === false && b.status !== 'cancelled';
+      // Share the same transactional query as create(): callbacks and new keys
+      // serialize on all attempts for this owner and canonical customer request,
+      // including replacements issued before this safeguard existed.
+      const matches = event === 'paid' && b.ownerUid && /^[a-f0-9]{64}$/.test(b.requestFingerprint || '') ? await tx.get(db.collection('bookings').where('ownerUid', '==', b.ownerUid).where('requestFingerprint', '==', b.requestFingerprint)) : null;
+      const peers = matches ? matches.docs.map(doc => doc.data()).filter(other => other.bookingId !== id && viaProvider(other)) : [];
+      const capturedPeers = peers.filter(paymentCompleted);
+      // A second booking's capture is money owed back, never another reservation.
+      const mayReserve = ['confirm', 'paid'].includes(event) && !capturedPeers.length && b.capacityReserved === false && b.status !== 'cancelled';
       const weeklyEnabled = mayReserve && weeklyPolicy?.enabled === true;
-      const weekKey = b.weekStart || (weeklyEnabled ? weekStartDate(b.tourDate, weeklyPolicy) : null);
+      const weekKey = b.weekStart || peers.find(other => other.capacityReserved && other.weekStart)?.weekStart || (weeklyEnabled || (weeklyPolicy?.enabled === true && peers.some(other => other.capacityReserved)) ? weekStartDate(b.tourDate, weeklyPolicy) : null);
       const tr = tourRef(b.tourDate), tour = await tx.get(tr);
       const weeklyRef = weekKey ? weekRef(weekKey) : null;
       const weekly = weeklyRef ? await tx.get(weeklyRef) : null;
@@ -150,9 +156,24 @@ function createBookingService(db, Timestamp, { weeklyPolicy = APPROVED_WEEK_POLI
         throw error;
       }
       if (!patch) return b;
+      const peerChanges = [];
+      if (event === 'paid' && peers.length) {
+        const related = booking => [...new Set([...(booking.relatedPaymentBookings || []), id, ...peers.map(other => other.bookingId)])].filter(otherId => otherId !== booking.bookingId);
+        patch.relatedPaymentBookings = related(b);
+        if (capturedPeers.length) {
+          Object.assign(patch, { additionalPaymentReview: true, refundStatus: 'manual_review_required', paymentReviewReason: 'duplicate-payment-across-attempts' });
+          if (!paymentCompleted(b)) Object.assign(patch, { status: 'payment_review', paymentStatus: 'pending_review', capacityReserved: false });
+        }
+        for (const other of peers) {
+          const peerPatch = paymentCompleted(other)
+            ? { relatedPaymentBookings: related(other), additionalPaymentReview: true }
+            : { ...(transition(other, 'cancel', nowMs) || {}), relatedPaymentBookings: related(other), paymentCapturedBy: id, paymentUrl: null, initiationLease: null, initiationLeaseUntil: null };
+          peerChanges.push({ booking: other, patch: peerPatch });
+        }
+      }
       if (patch.paymentReviewReason === 'overbooked-at-payment' && room.code) patch.capacityCheckCode = room.code;
       const current = tour.data()?.currentRegistrations || 0;
-      const release = b.capacityReserved && patch.capacityReserved === false ? b.participants : 0;
+      const release = (b.capacityReserved && patch.capacityReserved === false ? b.participants : 0) + peerChanges.reduce((sum, other) => sum + (other.booking.capacityReserved && other.patch.capacityReserved === false ? other.booking.participants : 0), 0);
       const reserve = !b.capacityReserved && patch.capacityReserved === true ? b.participants : 0;
       if (reserve && weekKey && !b.weekStart) patch.weekStart = weekKey;
       if (release && current < release) throw fault('capacity-requires-reconciliation');
@@ -160,7 +181,8 @@ function createBookingService(db, Timestamp, { weeklyPolicy = APPROVED_WEEK_POLI
       const now = Timestamp.fromMillis(nowMs), revision = b.revision + 1, updated = { ...b, ...patch, revision, updatedAt: now };
       const held = booking => booking.capacityReserved && booking.status !== 'confirmed' ? booking.participants : 0;
       const confirmed = booking => booking.capacityReserved && booking.status === 'confirmed' ? booking.participants : 0;
-      const heldDelta = held(updated) - held(b), confirmedDelta = confirmed(updated) - confirmed(b);
+      const heldDelta = held(updated) - held(b) + peerChanges.reduce((sum, other) => sum + held({ ...other.booking, ...other.patch }) - held(other.booking), 0);
+      const confirmedDelta = confirmed(updated) - confirmed(b) + peerChanges.reduce((sum, other) => sum + confirmed({ ...other.booking, ...other.patch }) - confirmed(other.booking), 0);
       let weeklyPatch;
       // Unreserved bookings never touch the weekly counter (cancel, expire, review).
       if (weeklyRef && (release || reserve || heldDelta || confirmedDelta)) {
@@ -176,10 +198,17 @@ function createBookingService(db, Timestamp, { weeklyPolicy = APPROVED_WEEK_POLI
       }
       if (release || reserve) tx.set(tr, { date: b.tourDate, currentRegistrations: current - release + reserve, updatedAt: now }, { merge: true });
       if (weeklyPatch) tx.set(weeklyRef, weeklyPatch, { merge: true });
+      for (const other of peerChanges) {
+        const peerRevision = other.booking.revision + 1;
+        tx.update(bookingRef(other.booking.bookingId), { ...other.patch, revision: peerRevision, updatedAt: now });
+        tx.create(db.doc(`bookingAudit/${other.booking.bookingId}-${peerRevision}`), { bookingId: other.booking.bookingId, event: 'related-payment-captured', actor, capturedBookingId: id, fromStatus: other.booking.status, toStatus: other.patch.status || other.booking.status, createdAt: now });
+        if (other.patch.status || other.patch.paymentStatus) jobs(tx, { ...other.booking, ...other.patch }, peerRevision, now);
+      }
       tx.update(ref, { ...patch, revision, updatedAt: now });
       tx.create(db.doc(`bookingAudit/${id}-${revision}`), { bookingId: id, event, actor, fromStatus: b.status, toStatus: updated.status, createdAt: now });
       // Verified money for a full tour: keep the payment record and alert the owner.
       if (patch.paymentReviewReason === 'overbooked-at-payment') tx.create(db.doc(`adminNotices/${id}-${revision}`), { type: 'overbooked-at-payment', bookingId: id, tourDate: b.tourDate, participants: b.participants, totalPrice: b.totalPrice, paymentMethod: b.paymentMethod, capacityCheckCode: room.code, status: 'open', createdAt: now, updatedAt: now });
+      if (capturedPeers.length) tx.create(db.doc(`adminNotices/${id}-${revision}`), { type: 'duplicate-payment-across-attempts', bookingId: id, relatedBookingIds: capturedPeers.map(other => other.bookingId), refundBookingId: id, totalPrice: b.totalPrice, status: 'open', createdAt: now, updatedAt: now });
       // First real confirmation only. Pending requests, browser return parameters,
       // late captures under review, repeated callbacks and cancellation never send.
       if (b.status !== 'confirmed' && updated.status === 'confirmed') enqueueConfirmedBookingWhatsApp(tx, db, updated, now);
