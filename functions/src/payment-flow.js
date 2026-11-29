@@ -20,7 +20,8 @@ function createPaymentFlow({ db, bookings, Timestamp, provider, urlsFor, clock =
     if (!snap.exists || snap.data().ownerUid !== uid || !viaProvider(snap.data())) throw failure('not-found');
     let b = snap.data();
     if (paymentCompleted(b)) return b;
-    await db.runTransaction(tx => bookings.assertNoCompletedPredecessor(tx, b));
+    // A paid sibling blocks another checkout, but must not hide this attempt's
+    // late capture. Discovery uses the same bounded budget and receipt binding.
     if (!closedUnpaid(b) && !(b.status === 'payment_pending' && b.holdExpiresAt?.toMillis() <= clock())) throw pendingVerification();
     if (b.paymentStatus !== 'failed' && b.initiationLeaseUntil?.toMillis() > clock()) throw pendingVerification();
     // A failed handshake with no delivered URL cannot have charged the customer.
@@ -51,9 +52,12 @@ function createPaymentFlow({ db, bookings, Timestamp, provider, urlsFor, clock =
         try { receipt = await provider.verifyTransaction({ booking: b, transactionIndex }); }
         catch { throw pendingVerification(); }
         if (receipt?.verified !== true || !['paid', 'decline'].includes(receipt.event)) throw pendingVerification();
-        const updated = await bookings.change(bookingId, receipt.event, 'provider:tranzila', receipt, clock());
-        if (receipt.event === 'paid') return updated;
+        b = await bookings.change(bookingId, receipt.event, 'provider:tranzila', receipt, clock());
       }
+      // Drain the report before returning: later captures need their own ledger
+      // entries and duplicate review even after the first completes the payment.
+      if (paymentCompleted(b)) return b;
+      await db.runTransaction(tx => bookings.assertNoCompletedPredecessor(tx, b));
       // `complete` proves pagination only. Neither an empty report nor declines
       // revoke a delivered hosted checkout or rule out an unreported capture.
       // This adapter has no independently verified close/void/finality API;
@@ -61,6 +65,7 @@ function createPaymentFlow({ db, bookings, Timestamp, provider, urlsFor, clock =
       throw pendingVerification();
     }
     // Only a checkout never issued to the customer is independently safe here.
+    await db.runTransaction(tx => bookings.assertNoCompletedPredecessor(tx, b));
     if (!closedUnpaid(b)) await bookings.change(bookingId, 'expire', 'system:expiry', null, clock());
     return db.runTransaction(async tx => {
       b = (await tx.get(ref)).data();

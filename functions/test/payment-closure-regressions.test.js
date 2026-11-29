@@ -181,6 +181,63 @@ test('49-hour report can recover a real capture rather than permanently failing 
   assert.equal(f.requests.filter(r => r.url.includes('handshake')).length, 1);
 });
 
+test('49-hour closure status retains every capture in one report and flags the duplicate', async () => {
+  const f = fixture({ paymentConfig: lookupConfig });
+  const id = (await f.call('createPayment', { body: INPUT })).body.bookingId;
+  f.advance(49 * 3600000); await f.api.expirePaymentHolds();
+  f.record(id, 42); f.record(id, 43);
+  const result = await f.call('paymentStatus', { method: 'GET', query: { id } });
+  assert.equal(result.statusCode, 200);
+  const receipts = [...f.db.data.values()].filter(v => v.bookingId === id && v.event === 'paid' && v.providerTransaction);
+  assert.deepEqual(receipts.map(r => r.providerTransaction.transactionIndex).sort(), ['42', '43']);
+  assert.equal(result.body.paymentStatus, 'pending_review');
+  assert.equal(result.body.additionalPaymentReview, true);
+  assert.equal(f.booking(id).paymentReviewReason, 'multiple-approved-transactions');
+  assert.equal(reports(f).length, 3); // One discovery, two independently bound receipts.
+  assert.equal(f.booking(id).closureLookups, 1);
+  assert.equal(f.seats(), 0);
+  const revision = f.booking(id).revision;
+  await f.call('paymentStatus', { method: 'GET', query: { id } });
+  assert.equal(reports(f).length, 3);
+  assert.equal(f.booking(id).revision, revision);
+});
+
+test('paid legacy replacement does not block 49-hour original capture discovery through status or resubmission', async () => {
+  for (const entry of ['status', 'resubmission']) {
+    const f = fixture({ paymentConfig: lookupConfig });
+    const id = (await f.call('createPayment', { body: INPUT })).body.bookingId;
+    f.advance(16 * 60000); await f.api.expirePaymentHolds();
+    const nextId = legacyReplacement(f, id);
+    f.record(nextId, 43);
+    assert.equal((await f.call('tranzilaWebhook', { query: { id: nextId }, body: { index: 43 } })).statusCode, 200);
+    assert.equal(f.booking(nextId).paymentStatus, 'paid');
+    f.advance(49 * 3600000 - 16 * 60000);
+    f.record(id, 42);
+    const before = reports(f).length;
+    const result = entry === 'status'
+      ? await f.call('paymentStatus', { method: 'GET', query: { id } })
+      : await f.call('createPayment', { body: INPUT });
+    assert.equal(result.statusCode, entry === 'status' ? 200 : 409);
+    if (entry === 'status') assert.equal(result.body.additionalPaymentReview, true);
+    else assert.equal(result.body.error, 'payment-already-completed');
+    assert.equal(reports(f).length - before, 2);
+    assert.equal(f.booking(id).closureLookups, 1);
+    assert.equal(f.booking(id).paymentStatus, 'pending_review');
+    assert.equal(f.booking(id).refundStatus, 'manual_review_required');
+    assert.equal(f.booking(id).paymentReviewReason, 'duplicate-payment-across-attempts');
+    assert.ok(f.booking(id).relatedPaymentBookings.includes(nextId));
+    assert.ok(f.booking(nextId).relatedPaymentBookings.includes(id));
+    assert.equal(f.booking(nextId).additionalPaymentReview, true);
+    const receipts = [...f.db.data.values()].filter(v => v.event === 'paid' && v.providerTransaction);
+    assert.deepEqual(receipts.map(r => r.providerTransaction.transactionIndex).sort(), ['42', '43']);
+    assert.ok([...f.db.data.entries()].some(([p, v]) => p.startsWith('adminNotices/') && v.type === 'duplicate-payment-across-attempts' && v.bookingId === id && v.status === 'open'));
+    assert.equal((await f.call('createPayment', { body: INPUT, key: 'a'.repeat(32) })).statusCode, 409);
+    assert.equal((await f.call('createPayment', { body: { retryBookingId: nextId } })).statusCode, 409);
+    assert.equal(f.requests.filter(r => r.url.includes('handshake')).length, 1);
+    assert.equal(f.seats(), 2);
+  }
+});
+
 test('49-hour independently closed attempt that never issued a checkout permits a new key', async () => {
   const f = fixture({ paymentConfig: lookupConfig });
   f.failHandshake();
