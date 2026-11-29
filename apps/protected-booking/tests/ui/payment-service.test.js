@@ -1,7 +1,8 @@
 import { beforeEach, afterEach, it, expect, vi } from 'vitest';
 import { webcrypto } from 'node:crypto';
 import { createRequire } from 'node:module';
-const { fixture: offlineSystem } = createRequire(import.meta.url)('../../../../functions/test/helpers/offline-system.js');
+const { fixture: offlineFixture, CONFIG } = createRequire(import.meta.url)('../../../../functions/test/helpers/offline-system.js');
+const offlineSystem = () => offlineFixture({ paymentConfig: { ...CONFIG, orderLookupVerified: true, orderFilterParameter: 'order_id' } });
 const mocked = vi.hoisted(() => ({ auth: { currentUser: null, authStateReady: vi.fn() }, signIn: vi.fn() }));
 vi.mock('../../src/utils/firebase', () => ({ auth: mocked.auth }));
 vi.mock('firebase/auth', () => ({ signInAnonymously: mocked.signIn }));
@@ -108,6 +109,49 @@ function connectOfflineApi(f) {
   return transport;
 }
 const cardBooking = { ...booking, paymentMethod: 'credit' };
+it('a delayed capture across expiry keeps the original key and never opens a second checkout', async () => {
+  const f = offlineSystem(); connectOfflineApi(f); const s = await service();
+  const key = await s.makeIdempotencyKey(cardBooking), first = await s.createCreditPayment(cardBooking, key);
+  f.record(first.bookingId); f.advance(16 * 60000);
+  await expect(s.createCreditPayment(cardBooking, key)).rejects.toThrow('payment-already-completed');
+  expect(await s.makeIdempotencyKey(cardBooking)).toBe(key);
+  expect([...f.db.data.keys()].filter(path => path.startsWith('bookings/'))).toHaveLength(1);
+  expect(f.requests.filter(r => r.url.includes('handshake'))).toHaveLength(1);
+});
+it('expiry status -> rotated key -> verified late capture -> status -> identical resubmit blocks the replacement', async () => {
+  const f = offlineSystem(); connectOfflineApi(f); const s = await service();
+  const key = await s.makeIdempotencyKey(cardBooking), first = await s.createCreditPayment(cardBooking, key);
+  f.advance(16 * 60000); await f.api.expirePaymentHolds();
+  await s.getPaymentStatus(first.bookingId);
+  const replacementKey = await s.makeIdempotencyKey(cardBooking);
+  expect(replacementKey).not.toBe(key);
+  f.record(first.bookingId);
+  await f.call('tranzilaWebhook', { query: { id: first.bookingId }, body: { index: 42 } });
+  expect(await s.getPaymentStatus(first.bookingId)).toMatchObject({ paymentStatus: 'pending_review' });
+  fetch.mockClear();
+  await expect(s.createCreditPayment(cardBooking, replacementKey)).rejects.toThrow('payment-already-completed');
+  expect(fetch).not.toHaveBeenCalled();
+  expect(await s.makeIdempotencyKey(cardBooking)).toBe(replacementKey);
+  expect([...f.db.data.keys()].filter(path => path.startsWith('bookings/'))).toHaveLength(1);
+  expect(f.requests.filter(r => r.url.includes('handshake'))).toHaveLength(1);
+});
+it('unverified booking-closed responses cannot rotate the key or retry create', async () => {
+  const s = await service(), key = await s.makeIdempotencyKey(cardBooking);
+  fetch.mockResolvedValue({ ok: false, status: 409, json: async () => ({ error: 'booking-closed' }) });
+  await expect(s.createCreditPayment(cardBooking, key)).rejects.toThrow('booking-closed');
+  expect(await s.makeIdempotencyKey(cardBooking)).toBe(key);
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+it('expired checkout with unavailable verification keeps its key through status and resubmission', async () => {
+  const f = offlineFixture(); connectOfflineApi(f); const s = await service();
+  const key = await s.makeIdempotencyKey(cardBooking), first = await s.createCreditPayment(cardBooking, key);
+  f.advance(16 * 60000); await f.api.expirePaymentHolds();
+  await expect(s.getPaymentStatus(first.bookingId)).rejects.toThrow('payment-verification-pending');
+  await expect(s.createCreditPayment(cardBooking, key)).rejects.toThrow('payment-verification-pending');
+  expect(await s.makeIdempotencyKey(cardBooking)).toBe(key);
+  expect(f.requests.filter(r => r.url.includes('handshake'))).toHaveLength(1);
+  expect([...f.db.data.keys()].filter(path => path.startsWith('bookings/'))).toHaveLength(1);
+});
 it('same-tab identical resubmission after confirmed expiry opens a new key and booking; old refreshes cannot rotate it again', async () => {
   const f = offlineSystem(); connectOfflineApi(f); const s = await service();
   const firstKey = await s.makeIdempotencyKey(cardBooking);
@@ -138,7 +182,7 @@ it.each(['createCreditPayment', 'createBooking'])('%s recovers from booking-clos
 });
 it('recovery is bounded to one create retry even when the replacement is also closed', async () => {
   const s = await service(), key = await s.makeIdempotencyKey(cardBooking);
-  fetch.mockResolvedValue({ ok: false, status: 409, json: async () => ({ error: 'booking-closed' }) });
+  fetch.mockResolvedValue({ ok: false, status: 409, json: async () => ({ error: 'booking-closed', replacementAllowed: true }) });
   await expect(s.createCreditPayment(cardBooking, key)).rejects.toThrow('booking-closed');
   expect(fetch).toHaveBeenCalledTimes(2);
   expect(fetch.mock.calls[1][1].headers['x-idempotency-key']).not.toBe(key);
@@ -169,7 +213,7 @@ it.each(['payment-verification-pending', 'payment-initiation-in-progress', 'paym
 it.each(['expired', 'failed', 'cancelled'])('confirmed %s status rotates the bound key', async paymentStatus => {
   const s = await service(), key = await s.makeIdempotencyKey(booking);
   const created = await s.createBooking(booking, key);
-  fetch.mockResolvedValue({ ok: true, json: async () => ({ bookingId: created.bookingId, status: 'cancelled', paymentStatus }) });
+  fetch.mockResolvedValue({ ok: true, json: async () => ({ bookingId: created.bookingId, status: 'cancelled', paymentStatus, replacementAllowed: true }) });
   await s.getPaymentStatus(created.bookingId);
   expect(await s.makeIdempotencyKey(booking)).not.toBe(key);
 });

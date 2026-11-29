@@ -35,9 +35,18 @@ function saveRecord(recordKey, record) {
   sessionStorage.setItem(recordKey, JSON.stringify(record));
 }
 const closedBooking = data => !['paid', 'pending_review'].includes(data.paymentStatus) && data.status !== 'payment_review' && (data.status === 'cancelled' || ['expired', 'failed', 'cancelled'].includes(data.paymentStatus));
+const completedPayment = data => ['paid', 'pending_review'].includes(data.paymentStatus) || data.status === 'payment_review';
+function blockReplacement(recordKey, owner) {
+  const record = readRecord(recordKey);
+  if (!record || record.owner !== owner) throw new Error('booking-session-unavailable');
+  // Status bindings for older attempts remain attached to the same request even
+  // after rotation, so a late capture also blocks an already-issued random key.
+  saveRecord(recordKey, { ...record, blocked: true });
+}
 function rotateClosedKey(recordKey, closedKey, owner) {
   const record = readRecord(recordKey);
   if (!record || record.owner !== owner) throw new Error('booking-session-unavailable');
+  if (record.blocked) throw new Error('payment-already-completed');
   // A stale status response or concurrent create recovery must not rotate the
   // replacement key again. Only the confirmed closed key may be replaced.
   if (record.key !== closedKey) return record.key;
@@ -91,7 +100,7 @@ async function request(path, options = {}, expectedOwner = null) {
     try { data = await abortable(response.json(), controller.signal); }
     catch { if (response.ok) throw new Error('invalid-booking-response'); data = {}; }
     controller.signal.throwIfAborted();
-    if (!response.ok) throw Object.assign(new Error(data.error || 'booking-request-failed'), { status: response.status });
+    if (!response.ok) throw Object.assign(new Error(data.error || 'booking-request-failed'), { status: response.status, replacementAllowed: data.replacementAllowed === true });
     if (!data || !/^BK-[a-f0-9]{20,24}$/.test(data.bookingId || '')) throw new Error('invalid-booking-response');
     if (path !== 'createPayment' && (!['pending', 'payment_pending', 'confirmed', 'cancelled', 'payment_review'].includes(data.status) || !['pending', 'creating', 'awaiting_payment', 'paid', 'failed', 'cancelled', 'expired', 'pending_review'].includes(data.paymentStatus))) throw new Error('invalid-booking-response');
     if (path === 'createBooking' && (!Number.isFinite(data.totalPrice) || data.totalPrice <= 0 || !Number.isFinite(data.pricePerPerson) || data.pricePerPerson <= 0)) throw new Error('invalid-booking-response');
@@ -107,7 +116,8 @@ export async function getPaymentStatus(id, { signal } = {}) {
   if (binding && (!/^chilik-booking-v3:[a-f0-9]{64}$/.test(binding.recordKey || '') || !/^[a-f0-9]{32}$/.test(binding.key || '') || !/^[a-f0-9]{64}$/.test(binding.owner || ''))) throw new Error('booking-session-unavailable');
   const data = await request(`paymentStatus?id=${encodeURIComponent(id)}`, { signal }, binding?.owner);
   if (data.bookingId !== id) throw new Error('invalid-booking-response');
-  if (binding && closedBooking(data)) rotateClosedKey(binding.recordKey, binding.key, binding.owner);
+  if (binding && completedPayment(data)) blockReplacement(binding.recordKey, binding.owner);
+  if (binding && closedBooking(data) && data.replacementAllowed === true) rotateClosedKey(binding.recordKey, binding.key, binding.owner);
   return data;
 }
 function requestOwner(key) {
@@ -117,20 +127,23 @@ function requestOwner(key) {
 }
 async function createWithRecovery(path, booking, key) {
   const owner = requestOwner(key), recordKey = await recordKeyFor(booking);
+  const current = readRecord(recordKey);
+  if (current?.owner === owner && current.blocked) throw new Error('payment-already-completed');
   const send = () => request(path, { method: 'POST', headers: { 'x-idempotency-key': key }, body: JSON.stringify(booking) }, owner);
   let data;
   try { data = await send(); }
   catch (error) {
-    // A timeout, abort or unknown verification outcome never reaches this branch:
-    // the server may already have created a booking or captured a payment.
-    if (error.message !== 'booking-closed' || error.status !== 409) throw error;
+    if (error.message === 'payment-already-completed') blockReplacement(recordKey, owner);
+    // Only explicit server proof of unpaid closure permits rotation. A bare
+    // booking-closed can mean an elapsed deadline or a lost initiation lease.
+    if (error.message !== 'booking-closed' || error.status !== 409 || error.replacementAllowed !== true) throw error;
     key = rotateClosedKey(recordKey, key, owner);
     data = await send(); // At most one recovery per submission.
   }
   const record = readRecord(recordKey);
   if (record?.key === key && record.owner === owner) {
     sessionStorage.setItem(`chilik-booking-ref-v3:${data.bookingId}`, JSON.stringify({ recordKey, key, owner }));
-    if (closedBooking(data)) rotateClosedKey(recordKey, key, owner);
+    if (closedBooking(data) && data.replacementAllowed === true) rotateClosedKey(recordKey, key, owner);
   }
   return data;
 }

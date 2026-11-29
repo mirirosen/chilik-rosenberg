@@ -1,5 +1,5 @@
 'use strict';
-const { validateBooking, fingerprint, identifiers, transition, fault } = require('./booking-core');
+const { validateBooking, fingerprint, identifiers, transition, fault, viaProvider, paymentCompleted, closedUnpaid } = require('./booking-core');
 const { APPROVED_WEEK_POLICY, validatePolicy, weekStartDate, assertWeeklyCounter, assertWeeklyAvailability } = require('./weekly-availability');
 const { enqueueConfirmedBookingWhatsApp } = require('./whatsapp-outbox');
 const { safePaymentAttempt } = require('./payment-attempt');
@@ -20,6 +20,15 @@ function createBookingService(db, Timestamp, { weeklyPolicy = APPROVED_WEEK_POLI
   const settingsRef = () => db.doc(`artifacts/${APP_ID}/public/data/settings/global`);
   const weekRef = key => db.doc(`bookingWeeks/${key}`);
   const calendarWeekRef = key => db.doc(`calendarAvailability/${key}`);
+  // The owner + canonical request fingerprint links attempts across random keys,
+  // including bookings created before retry metadata was introduced. A caller
+  // cannot bypass the relationship by omitting browser-supplied retry fields.
+  async function assertNoCompletedPredecessor(tx, booking) {
+    const matches = await tx.get(db.collection('bookings').where('ownerUid', '==', booking.ownerUid).where('requestFingerprint', '==', booking.requestFingerprint));
+    const previous = matches.docs.map(doc => doc.data()).filter(b => b.bookingId !== booking.bookingId && viaProvider(b));
+    if (previous.some(paymentCompleted)) throw Object.assign(fault('payment-already-completed'), { status: 409 });
+    return previous;
+  }
   function jobs(tx, booking, revision, now, kinds = ['email', 'calendar']) {
     for (const kind of kinds) {
       if (kind === 'email' && !booking.email) continue;
@@ -31,9 +40,9 @@ function createBookingService(db, Timestamp, { weeklyPolicy = APPROVED_WEEK_POLI
   // Creating a booking never reserves capacity (bank transfer, bit or card).
   // Availability is still checked so an already full tour is rejected early,
   // but tour/week counters change only when payment is confirmed (see change()).
-  // options.providerCheckout: a Bit booking opened by the Tranzila checkout (payment flow
-  // only). It follows the card lifecycle; without it Bit stays a legacy manual request.
-  async function create(uid, key, input, nowMs = Date.now(), { providerCheckout = false } = {}) {
+  // options.providerCheckout is set only by payment-flow for card/Bit checkout.
+  // Without it Bit stays a legacy manual request.
+  async function create(uid, key, input, nowMs = Date.now(), { providerCheckout = false, verifiedPredecessors = {} } = {}) {
     const data = validateBooking(input, new Date(nowMs)), id = identifiers(uid, key), ref = bookingRef(id), digest = fingerprint(data);
     return db.runTransaction(async tx => {
       const [existing, tour, settings] = await Promise.all([tx.get(ref), tx.get(tourRef(data.tourDate)), tx.get(settingsRef())]);
@@ -41,7 +50,7 @@ function createBookingService(db, Timestamp, { weeklyPolicy = APPROVED_WEEK_POLI
         const b = existing.data();
         if (b.requestFingerprint !== digest || b.ownerUid !== uid) throw fault('idempotency-conflict');
         if (b.status === 'cancelled' && ['paid', 'pending_review'].includes(b.paymentStatus)) throw Object.assign(fault('payment-already-completed'), { status: 409 });
-        if (b.status === 'cancelled' || ['expired', 'failed'].includes(b.paymentStatus)) throw fault('booking-closed');
+        if (b.status === 'cancelled' || ['expired', 'failed'].includes(b.paymentStatus)) throw Object.assign(fault('booking-closed'), { replacementAllowed: !viaProvider(b) });
         return { ...b, reused: true };
       }
       let weekKey = null;
@@ -52,10 +61,17 @@ function createBookingService(db, Timestamp, { weeklyPolicy = APPROVED_WEEK_POLI
         assertWeeklyAvailability(calendar.data(), counter.data(), { policy: weeklyPolicy, weekStart: weekKey, tourDate: data.tourDate, maxParticipants: settings.data()?.globalMaxParticipants ?? 30, participants: data.participants, nowMs });
       }
       assertTourRoom(tour.data(), settings.data(), data.tourDate, data.participants);
+      const predecessors = providerCheckout ? await assertNoCompletedPredecessor(tx, { bookingId: id, ownerUid: uid, requestFingerprint: digest }) : [];
+      // Only payment-flow may supply these verified revisions, after checking
+      // every predecessor's processor report. Re-read in this transaction so a
+      // capture, reopened attempt or concurrent replacement invalidates the proof.
+      if (predecessors.some(b => !closedUnpaid(b) || verifiedPredecessors[b.bookingId] !== b.revision)) {
+        throw Object.assign(fault('payment-verification-pending'), { status: 503, predecessorIds: predecessors.map(b => b.bookingId) });
+      }
       const now = Timestamp.fromMillis(nowMs), bitCheckout = providerCheckout === true && data.paymentMethod === 'bit', credit = data.paymentMethod === 'credit' || bitCheckout;
       // holdExpiresAt is only the card checkout window (abandoned checkouts are
       // closed by expirePaymentHolds); no seat is held during it.
-      const booking = { ...data, ...(bitCheckout ? { paymentProvider: 'tranzila' } : {}), ...(weekKey ? { weekStart: weekKey } : {}), bookingId: id, ownerUid: uid, requestFingerprint: digest, schemaVersion: 2, capacityReserved: false, revision: 1, status: credit ? 'payment_pending' : 'pending', paymentStatus: credit ? 'creating' : 'pending', holdExpiresAt: credit ? Timestamp.fromMillis(nowMs + 15 * 60000) : null, createdAt: now, updatedAt: now };
+      const booking = { ...data, ...(bitCheckout ? { paymentProvider: 'tranzila' } : {}), ...(predecessors.length ? { paymentPredecessors: predecessors.map(b => b.bookingId) } : {}), ...(weekKey ? { weekStart: weekKey } : {}), bookingId: id, ownerUid: uid, requestFingerprint: digest, schemaVersion: 2, capacityReserved: false, revision: 1, status: credit ? 'payment_pending' : 'pending', paymentStatus: credit ? 'creating' : 'pending', holdExpiresAt: credit ? Timestamp.fromMillis(nowMs + 15 * 60000) : null, createdAt: now, updatedAt: now };
       tx.create(ref, booking);
       // Availability is unchanged, so no calendar job is due at creation.
       jobs(tx, booking, 1, now, credit ? [] : ['email']);
@@ -171,6 +187,6 @@ function createBookingService(db, Timestamp, { weeklyPolicy = APPROVED_WEEK_POLI
       return updated;
     });
   }
-  return { create, change, bookingRef, tourRef };
+  return { create, change, bookingRef, tourRef, assertNoCompletedPredecessor };
 }
 module.exports = { createBookingService, assertTourRoom };

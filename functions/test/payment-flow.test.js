@@ -55,3 +55,53 @@ test('stale initiator cannot cancel checkout issued under a newer lease', async 
   assert.equal(saved.capacityReserved, false);
   assert.equal(db.data.get(bookings.tourRef(input.tourDate).path)?.currentRegistrations ?? 0, 0);
 });
+
+test('closure authorizes rotation only after a complete independently verified unpaid report', async () => {
+  const cases = [
+    [{}, true], // A complete empty report for an actually cancelled checkout.
+    [{ async findTransactionIndexes() { return { complete: true, transactionIndexes: [1] }; } }, true],
+    [{ assertLookupReady() { throw new Error('disabled'); } }, false],
+    [{ async findTransactionIndexes() { throw new Error('timeout'); } }, false],
+    [{ async findTransactionIndexes() { return { complete: false, transactionIndexes: [] }; } }, false],
+    [{ async findTransactionIndexes() { return { complete: true }; } }, false],
+    [{ async findTransactionIndexes() { return { complete: true, transactionIndexes: [1, 1] }; } }, false],
+    [{ async findTransactionIndexes() { return { complete: true, transactionIndexes: [-1] }; } }, false],
+    [{ async findTransactionIndexes() { return { complete: true, transactionIndexes: [1] }; }, async verifyTransaction() { throw new Error('timeout'); } }, false],
+    [{ async findTransactionIndexes() { return { complete: true, transactionIndexes: [1] }; }, async verifyTransaction() { return { verified: false, event: 'decline' }; } }, false],
+  ];
+  for (const [extra, allowed] of cases) {
+    const s = setup({ assertReady() {}, assertLookupReady() {},
+      async createCheckout() { return { paymentUrl: 'https://directng.tranzila.com/test/', paymentTerminal: 'term' }; },
+      async findTransactionIndexes() { return { complete: true, transactionIndexes: [] }; },
+      async verifyTransaction({ booking }) { return { verified: true, bookingId: booking.bookingId, transactionKey: 'term:1', amount: 500, currency: 'ILS', event: 'decline' }; },
+      ...extra,
+    });
+    const first = await s.flow.create('u', 'a'.repeat(32), input);
+    await s.bookings.change(first.bookingId, 'cancel', 'admin', null, NOW);
+    await assert.rejects(s.flow.create('u', 'a'.repeat(32), input), error => allowed
+      ? error.message === 'booking-closed' && error.replacementAllowed === true
+      : error.message === 'payment-verification-pending' && error.status === 503 && error.replacementAllowed !== true);
+    assert.equal([...s.db.data.keys()].filter(k => k.startsWith('bookings/')).length, 1);
+  }
+});
+
+test('a predecessor capture during replacement handshake prevents delivery of the new checkout', async () => {
+  let s, originalId, calls = 0;
+  s = setup({ assertReady() {}, assertLookupReady() {},
+    async findTransactionIndexes() { return { complete: true, transactionIndexes: [] }; },
+    async verifyTransaction({ booking }) { return { verified: true, bookingId: booking.bookingId, transactionKey: 'term:9', amount: 500, currency: 'ILS', event: 'paid' }; },
+    async createCheckout() {
+      calls++;
+      if (calls === 2) await s.flow.notify({ bookingId: originalId, transactionIndex: 9 });
+      return { paymentUrl: `https://directng.tranzila.com/test/?attempt=${calls}`, paymentTerminal: 'term' };
+    },
+  });
+  originalId = (await s.flow.create('u', 'a'.repeat(32), input)).bookingId;
+  await s.bookings.change(originalId, 'cancel', 'admin', null, NOW);
+  await assert.rejects(s.flow.create('u', 'b'.repeat(32), input), /payment-already-completed/);
+  const replacement = [...s.db.data.values()].find(b => b.paymentPredecessors?.includes(originalId));
+  assert.ok(replacement);
+  assert.equal(replacement.paymentUrl, undefined);
+  assert.equal(replacement.paymentStatus, 'failed');
+  assert.equal(s.db.data.get(s.bookings.bookingRef(originalId).path).paymentStatus, 'pending_review');
+});

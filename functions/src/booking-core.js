@@ -37,6 +37,8 @@ function identifiers(uid, key) {
 // only by a verified provider receipt; an admin can never confirm them as paid.
 // A Bit booking without paymentProvider is a legacy manual request.
 function viaProvider(booking) { return booking.paymentMethod === 'credit' || (booking.paymentMethod === 'bit' && booking.paymentProvider === 'tranzila'); }
+const paymentCompleted = booking => ['paid', 'pending_review'].includes(booking.paymentStatus) || booking.status === 'payment_review';
+const closedUnpaid = booking => !paymentCompleted(booking) && (booking.status === 'cancelled' || ['expired', 'failed', 'cancelled'].includes(booking.paymentStatus));
 // Seats are reserved only when payment is confirmed: a verified provider capture
 // ('paid') or an admin confirmation of a legacy bank/bit request ('confirm').
 // options.capacityAvailable tells whether the tour/weekly quota has room for
@@ -87,4 +89,4 @@ function transition(booking, event, nowMs = Date.now(), { capacityAvailable = fa
   }
   throw fault('invalid-transition');
 }
-module.exports = { validateBooking, fingerprint, identifiers, transition, fault, viaProvider };
+module.exports = { validateBooking, fingerprint, identifiers, transition, fault, viaProvider, paymentCompleted, closedUnpaid };

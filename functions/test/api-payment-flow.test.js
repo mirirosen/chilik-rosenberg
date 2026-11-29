@@ -1,6 +1,85 @@
 'use strict';
 const test = require('node:test'), assert = require('node:assert/strict');
 const { fixture, INPUT, KEY, NOW, CONFIG } = require('./helpers/offline-system');
+const lookupConfig = { ...CONFIG, orderLookupVerified: true, orderFilterParameter: 'order_id' };
+
+test('resubmission across checkout expiry verifies a delayed capture before allowing a replacement', async () => {
+  for (const scheduledExpiry of [false, true]) {
+    const f = fixture({ paymentConfig: lookupConfig });
+    const first = await f.call('createPayment', { body: INPUT }), id = first.body.bookingId;
+    f.record(id);
+    f.advance(16 * 60000);
+    if (scheduledExpiry) await f.api.expirePaymentHolds();
+    const replay = await f.call('createPayment', { body: INPUT });
+    assert.equal(replay.statusCode, 409);
+    assert.equal(replay.body.error, 'payment-already-completed');
+    assert.ok(['paid', 'pending_review'].includes(f.booking(id).paymentStatus));
+    assert.ok(f.requests.some(r => r.url.includes('report.tranzila.com')));
+    assert.equal([...f.db.data.keys()].filter(p => p.startsWith('bookings/')).length, 1);
+    assert.equal(f.requests.filter(r => r.url.includes('handshake')).length, 1);
+  }
+});
+
+test('unknown verification at expiry never authorizes replacement, even with a different key', async () => {
+  const f = fixture(); // The order lookup is deliberately not configured.
+  const id = (await f.call('createPayment', { body: INPUT })).body.bookingId;
+  f.advance(16 * 60000); await f.api.expirePaymentHolds();
+  for (const key of [KEY, 'f'.repeat(32)]) {
+    const result = await f.call('createPayment', { body: INPUT, key });
+    assert.equal(result.statusCode, 503);
+    assert.equal(result.body.error, 'payment-verification-pending');
+    assert.equal(result.body.replacementAllowed, undefined);
+  }
+  assert.equal([...f.db.data.keys()].filter(p => p.startsWith('bookings/')).length, 1);
+  assert.equal(f.requests.filter(r => r.url.includes('handshake')).length, 1);
+});
+
+test('a late capture blocks an issued replacement key on the server without another status lookup', async () => {
+  for (const endpoint of ['createPayment', 'createBooking']) {
+    const f = fixture({ paymentConfig: lookupConfig });
+    const id = (await f.call(endpoint, { body: INPUT })).body.bookingId;
+    f.advance(16 * 60000); await f.api.expirePaymentHolds();
+    const closed = await f.call('paymentStatus', { method: 'GET', query: { id } });
+    assert.equal(closed.body.replacementAllowed, true);
+    f.record(id);
+    assert.equal((await f.call('tranzilaWebhook', { query: { id }, body: { index: 42 } })).body.paymentStatus, 'pending_review');
+    const result = await f.call(endpoint, { body: INPUT, key: 'f'.repeat(32) });
+    assert.equal(result.statusCode, 409);
+    assert.equal(result.body.error, 'payment-already-completed');
+    assert.equal([...f.db.data.keys()].filter(p => p.startsWith('bookings/')).length, 1);
+    assert.equal(f.requests.filter(r => r.url.includes('handshake')).length, 1);
+  }
+});
+
+test('paid predecessors, including cancelled paid bookings, block a new key before checkout', async () => {
+  for (const cancel of [false, true]) {
+    const f = fixture({ paymentConfig: lookupConfig });
+    const id = (await f.call('createPayment', { body: INPUT })).body.bookingId;
+    f.record(id); await f.call('tranzilaWebhook', { query: { id }, body: { index: 42 } });
+    if (cancel) await f.call('updateBookingStatus', { token: 'admin', body: { bookingId: id, status: 'cancelled' } });
+    const result = await f.call('createPayment', { body: INPUT, key: 'f'.repeat(32) });
+    assert.equal(result.statusCode, 409);
+    assert.equal(result.body.error, 'payment-already-completed');
+    assert.equal(f.requests.filter(r => r.url.includes('handshake')).length, 1);
+  }
+});
+
+test('verified unpaid closure still allows a new key and attempt, then a predecessor capture blocks replay and retry', async () => {
+  const f = fixture({ paymentConfig: lookupConfig });
+  const first = (await f.call('createPayment', { body: INPUT })).body;
+  f.advance(16 * 60000); await f.api.expirePaymentHolds();
+  const replacement = await f.call('createPayment', { body: INPUT, key: 'f'.repeat(32) });
+  assert.equal(replacement.statusCode, 201);
+  assert.notEqual(replacement.body.bookingId, first.bookingId);
+  f.record(first.bookingId);
+  await f.call('tranzilaWebhook', { query: { id: first.bookingId }, body: { index: 42 } });
+  for (const body of [INPUT, { retryBookingId: replacement.body.bookingId }]) {
+    const result = await f.call('createPayment', { body, key: 'f'.repeat(32) });
+    assert.equal(result.statusCode, 409);
+    assert.equal(result.body.error, 'payment-already-completed');
+  }
+  assert.equal(f.requests.filter(r => r.url.includes('handshake')).length, 2);
+});
 
 test('offline HTTP checkout -> report verification -> refresh -> duplicate -> admin cancel lifecycle', async () => {
   const f = fixture();
