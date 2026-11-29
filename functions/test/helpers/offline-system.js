@@ -44,7 +44,13 @@ function fixture({ weeklyPolicy, paymentConfig = CONFIG } = {}) {
       return { ok: true, json: async () => ({ error_code: 0, thtk: 'fixture-handshake-token' }) };
     }
     assert.equal(url, 'https://report.tranzila.com/v1/transaction', 'no unrecognized network destinations');
-    const row = reports.get(JSON.parse(options.body).transaction_index);
+    const query = JSON.parse(options.body);
+    if (query.transaction_index === undefined) {
+      const order = query.ufields?.[0]?.value;
+      const matching = [...reports.values()].filter(row => order === undefined || row[paymentConfig.orderReportField] === order);
+      return { ok: true, json: async () => ({ transactions: matching, total: matching.length, rows: matching.length }) };
+    }
+    const row = reports.get(query.transaction_index);
     return { ok: true, json: async () => ({ transactions: row ? [row] : [] }) };
   } });
   const flow = createPaymentFlow({ db, bookings, Timestamp: ts, provider, clock: () => now, urlsFor: id => ({ success: `https://example.com/booking?payment=success&id=${id}`, failure: `https://example.com/booking?payment=failed&id=${id}`, notify: `https://example.com/notify?id=${id}` }) });
@@ -60,7 +66,7 @@ function fixture({ weeklyPolicy, paymentConfig = CONFIG } = {}) {
     const res = { statusCode: null, headers: {}, status(n) { this.statusCode = n; return this; }, set(k, v) { this.headers[k] = v; return this; }, json(b) { this.body = JSON.parse(JSON.stringify(b)); return this; }, end() { return this; } };
     await api[name](req, res); return res;
   }
-  return { db, api, bookings, jobs, requests, logs, call, advance: ms => { now += ms; }, failHandshake: () => { handshakeFailure = true; }, record: (id, index = 42, patch = {}) => reports.set(index, { index, authorization_number: 147934, amount: 50000, currency: '1', processor_response_code: '000', child_terminal: paymentConfig.terminal, [paymentConfig.orderReportField]: id, txn_type: 'FIXTURE_CAPTURE', tranmode: 'FIXTURE_MODE', transtatus: 1, txn_payment_method: 'CC', cancelfdid: null, cancelfdnumber: null, ...patch }), booking: id => db.data.get(`bookings/${id}`), seats: () => db.data.get(bookings.tourRef(INPUT.tourDate).path)?.currentRegistrations ?? 0, jobsCount: () => [...db.data.keys()].filter(k => k.startsWith('integrationJobs/')).length };
+  return { db, api, bookings, jobs, requests, logs, call, advance: ms => { now += ms; }, failHandshake: (fail = true) => { handshakeFailure = fail; }, record: (id, index = 42, patch = {}) => reports.set(index, { index, authorization_number: 147934, amount: 50000, currency: '1', processor_response_code: '000', child_terminal: paymentConfig.terminal, [paymentConfig.orderReportField]: id, txn_type: 'FIXTURE_CAPTURE', tranmode: 'FIXTURE_MODE', transtatus: 1, txn_payment_method: 'CC', cancelfdid: null, cancelfdnumber: null, ...patch }), booking: id => db.data.get(`bookings/${id}`), seats: () => db.data.get(bookings.tourRef(INPUT.tourDate).path)?.currentRegistrations ?? 0, jobsCount: () => [...db.data.keys()].filter(k => k.startsWith('integrationJobs/')).length };
 }
 
 module.exports = { fixture, INPUT, KEY, NOW, CONFIG };

@@ -35,7 +35,7 @@ function createPaymentReconciler({ db, bookings, Timestamp, provider, isEnabled 
         let receipt;
         try { receipt = await provider.verifyTransaction({ booking: claim.booking, transactionIndex }); }
         catch (error) { pending = true; errorCode = safeFailure(error); continue; }
-        if (receipt?.verified !== true || receipt.event !== 'paid') { pending = true; errorCode = 'provider-verification-pending'; continue; }
+        if (receipt?.verified !== true || !['paid', 'decline'].includes(receipt.event)) { pending = true; errorCode = 'provider-verification-pending'; continue; }
         // The same atomic receipt/transition path as the webhook authorizes
         // payment. Neither discovery nor a callback hint can create a receipt.
         const owned = await db.runTransaction(async tx => {
@@ -44,7 +44,7 @@ function createPaymentReconciler({ db, bookings, Timestamp, provider, isEnabled 
         });
         if (!owned) return { stale: true };
         await bookings.change(claim.booking.bookingId, receipt.event, 'provider:tranzila', receipt, clock());
-        verified++;
+        if (receipt.event === 'paid') verified++;
       }
     } catch (error) { pending = true; errorCode = safeFailure(error); }
     const finishedMs = clock();

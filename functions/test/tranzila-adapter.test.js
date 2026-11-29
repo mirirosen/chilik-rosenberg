@@ -39,22 +39,46 @@ test('only independently queried and fully bound successful capture produces rec
   const receipt = await p.verifyTransaction({ booking, transactionIndex: '42' });
   assert.equal(receipt.verified, true); assert.equal(receipt.transactionKey, 'test-terminal:42');
 });
-test('wrong order/terminal/index/amount/currency/type/cancellation/decline never fulfill', async () => {
+test('wrong order/terminal/index/amount/currency/type/cancellation never fulfill; verified decline has no paid receipt', async () => {
   for (const patch of [{ user_defined_3: 'other' }, { child_terminal: 'other' }, { index: 43 }, { amount: 499 }, { currency: '2' }, { txn_type: 'VERIFY' }, { tranmode: 'CREDIT' }, { cancelfdid: 1 }, { cancelfdnumber: 1 }, { processor_response_code: '001' }]) {
     const p = createTranzilaAdapter({ config, fetchImpl: respond({ transactions: [{ ...row, ...patch }] }) });
-    await assert.rejects(p.verifyTransaction({ booking, transactionIndex: 42 }), /verification-pending/);
+    if (patch.processor_response_code) {
+      const receipt = await p.verifyTransaction({ booking, transactionIndex: 42 });
+      assert.equal(receipt.event, 'decline'); assert.equal(receipt.verified, true);
+      assert.equal(receipt.providerTransaction, undefined);
+    } else await assert.rejects(p.verifyTransaction({ booking, transactionIndex: 42 }), /verification-pending/);
   }
 });
 test('only a successful report of this exact row with a non-000 processor response is marked declined', async () => {
   const outcome = async (body, fetchImpl = respond(body)) => {
-    try { await createTranzilaAdapter({ config, fetchImpl }).verifyTransaction({ booking, transactionIndex: 42 }); return 'paid'; }
-    catch (error) { if (error.declined === true) { assert.equal(error.code, 'provider-verification-pending'); return 'declined'; } return error.code; }
+    try {
+      const receipt = await createTranzilaAdapter({ config, fetchImpl }).verifyTransaction({ booking, transactionIndex: 42 });
+      assert.equal(receipt.verified, true); return receipt.event === 'decline' ? 'declined' : receipt.event;
+    } catch (error) { return error.code; }
   };
   assert.equal(await outcome({ transactions: [{ ...row, processor_response_code: '033' }] }), 'declined');
-  for (const patch of [{ processor_response_code: '033', user_defined_3: 'other' }, { processor_response_code: '033', child_terminal: 'other' }, { processor_response_code: '033', index: 43 }, { processor_response_code: undefined }, { processor_response_code: 33 }, { amount: 499 }]) assert.equal(await outcome({ transactions: [{ ...row, ...patch }] }), 'provider-verification-pending');
+  for (const patch of [{ processor_response_code: '033', user_defined_3: 'other' }, { processor_response_code: '033', child_terminal: 'other' }, { processor_response_code: '033', index: 43 }, { processor_response_code: '033', amount: 499 }, { processor_response_code: '033', currency: '2' }, { processor_response_code: undefined }, { processor_response_code: 33 }, { amount: 499 }]) assert.equal(await outcome({ transactions: [{ ...row, ...patch }] }), 'provider-verification-pending');
   assert.equal(await outcome({ error_code: 5, transactions: [{ ...row, processor_response_code: '033' }] }), 'provider-verification-pending');
   assert.equal(await outcome(null, async () => ({ ok: false })), 'payment-provider-unavailable');
   assert.equal(await outcome(null, async () => { throw new Error('timeout'); }), 'payment-provider-unavailable');
+});
+test('verified paid and decline receipts whitelist response code and optional safe brand only', async () => {
+  for (const processor_response_code of ['000', '033']) {
+    for (const [brandFields, expected] of [
+      [{}, {}], [{ card_brand: 2 }, { card_brand: '2' }], [{ card_brand: 'Visa' }, { card_brand: 'Visa' }],
+      [{ card_type_name: 'Mastercard' }, { card_brand: 'Mastercard' }],
+      [{ card_brand: 'Visa 1234' }, {}], [{ card_brand: '1234' }, {}], [{ card_brand: { name: 'Visa' } }, {}],
+      [{ card_type_name: 'Visa\nprivate-token' }, {}], [{ card_brand: 'private-token' }, {}],
+    ]) {
+      const privateMarker = 'fixture-sensitive-value';
+      const p = createTranzilaAdapter({ config, fetchImpl: respond({ transactions: [{ ...row, ...brandFields, processor_response_code,
+        credit_card_token: privateMarker, card_number: privateMarker, card_mask: privateMarker, cvv: privateMarker, expiration_month: privateMarker, card_description: privateMarker }] }) });
+      const receipt = await p.verifyTransaction({ booking, transactionIndex: 42 });
+      assert.equal(receipt.event, processor_response_code === '000' ? 'paid' : 'decline');
+      assert.deepEqual(receipt.paymentAttempt, { processor_response_code, ...expected });
+      assert.ok(!JSON.stringify(receipt).includes(privateMarker));
+    }
+  }
 });
 test('ambiguous/empty report and transport outage fail closed', async () => {
   for (const transactions of [[], [row, row]]) await assert.rejects(createTranzilaAdapter({ config, fetchImpl: respond({ transactions }) }).verifyTransaction({ booking, transactionIndex: 42 }), /verification-pending/);

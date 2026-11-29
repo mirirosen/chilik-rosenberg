@@ -2,6 +2,7 @@
 const { FUNCTION_REGION, BOOKING_RUNTIME, INTEGRATION_RUNTIME } = require('./deployment-config');
 const { authenticate, canReadStatus } = require('./access');
 const { createAdminBookingContactCard } = require('./booking-contact-card');
+const { viaProvider, paymentCompleted, closedUnpaid } = require('./booking-core');
 // Human-readable explanations (admin UI) for errors raised when payment is confirmed.
 const ERROR_MESSAGES = Object.freeze({
   'capacity-full-at-confirmation': 'אין מספיק מקום פנוי בסיור כדי לאשר את ההזמנה. המקום לא נשמר וההזמנה נשארה ממתינה. יש לפנות מקום או לתאם מועד אחר עם הלקוח.',
@@ -47,7 +48,7 @@ function createBookingApi({ onRequest, onSchedule, db, Timestamp, bookings, jobs
         const status = error.status || (error.message === 'not-found' ? 404 : safe ? 409 : 500);
         logger.error('booking-api', { code: safe ? error.message : 'request-failed' });
         const message = safe ? ERROR_MESSAGES[error.message] : null;
-        return json(res, status, { error: error.status || safe ? error.message : 'request-failed', ...(message ? { message } : {}) });
+        return json(res, status, { error: error.status || safe ? error.message : 'request-failed', ...(message ? { message } : {}), ...(error.message === 'booking-closed' && error.replacementAllowed === true ? { replacementAllowed: true } : {}) });
       }
     });
   }
@@ -55,6 +56,7 @@ function createBookingApi({ onRequest, onSchedule, db, Timestamp, bookings, jobs
     // tourDate/participants let the owner's confirmation screen show the booking summary.
     return { bookingId: b.bookingId, status: b.status, paymentStatus: b.paymentStatus, totalPrice: b.totalPrice, pricePerPerson: b.pricePerPerson, tourDate: b.tourDate, participants: b.participants, reused: b.reused === true,
       ...(b.refundStatus === 'manual_review_required' ? { refundStatus: b.refundStatus } : {}),
+      ...(b.replacementAllowed === true || (!viaProvider(b) && closedUnpaid(b)) ? { replacementAllowed: true } : {}),
       ...(b.additionalPaymentReview === true ? { additionalPaymentReview: true } : {}) };
   }
   async function create(req, res, user) {
@@ -78,8 +80,10 @@ function createBookingApi({ onRequest, onSchedule, db, Timestamp, bookings, jobs
     if (!/^BK-[a-f0-9]{20,24}$/.test(id)) return json(res, 400, { error: 'invalid-id' });
     const snap = await bookings.bookingRef(id).get();
     if (!snap.exists || !canReadStatus(snap.data(), user)) return json(res, 404, { error: 'not-found' });
-    return json(res, 200, publicBooking(snap.data()));
-  }, false, false, true);
+    let b = snap.data();
+    if (viaProvider(b) && (b.closureDrainIncomplete || (!paymentCompleted(b) && (closedUnpaid(b) || b.holdExpiresAt?.toMillis() <= Timestamp.now().toMillis())))) b = await paymentFlow.status(b);
+    return json(res, 200, publicBooking(b));
+  }, false, true, true);
   api.updateBookingStatus = endpoint('POST', async (req, res, user) => {
     const { bookingId, status } = req.body || {};
     if (!/^BK-[a-f0-9]{24}$/.test(bookingId || '') || !['confirmed', 'cancelled'].includes(status)) return json(res, 400, { error: 'invalid-status-request' });

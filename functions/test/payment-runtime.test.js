@@ -54,8 +54,8 @@ test('Firebase export discovery binds payment secrets only where needed and read
     assert.equal(handler.runtimeOptions.region,'us-central1',name);
     assert.equal(handler.runtimeOptions.serviceAccount,['processIntegrationJobs','calendarAvailability'].includes(name)?integrationIdentity:bookingIdentity,name);
   }
-  for (const name of ['createBooking','createPayment','tranzilaWebhook']) assert.equal(exports[name].runtimeOptions.secrets.length,2);
-  for (const name of ['paymentStatus','updateBookingStatus','retryIntegrationJob','calendarAvailability']) assert.equal(exports[name].runtimeOptions.secrets,undefined);
+  for (const name of ['createBooking','createPayment','paymentStatus','tranzilaWebhook']) assert.equal(exports[name].runtimeOptions.secrets.length,2);
+  for (const name of ['updateBookingStatus','retryIntegrationJob','calendarAvailability']) assert.equal(exports[name].runtimeOptions.secrets,undefined);
   assert.equal(exports.refreshCalendarAvailability,undefined);
   for (const name of ['reconcilePayments','expirePaymentHolds','processIntegrationJobs']) assert.equal(exports[name],undefined);
   assert.equal(scheduleOptions.length,0);

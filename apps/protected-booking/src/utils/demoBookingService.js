@@ -56,13 +56,18 @@ export function getDemoAvailability() {
 export async function makeDemoIdempotencyKey(booking) {
   assertDemo();
   const fingerprint = await digest(bookingFingerprint(booking));
-  // Read after the asynchronous digest so simultaneous submits converge.
+  const oldKey = load().keys[fingerprint];
+  const oldId = oldKey ? `BK-${(await digest(`demo:${oldKey}`)).slice(0, 24)}` : null;
+  // Read again after the asynchronous digest so simultaneous rotations converge.
   const store = load();
-  if (!store.keys[fingerprint]) { store.keys[fingerprint] = crypto.randomUUID().replace(/-/g, ''); save(store); }
+  const prior = store.bookings[oldId];
+  if (!store.keys[fingerprint] || (store.keys[fingerprint] === oldKey && prior && !['paid', 'pending_review'].includes(prior.paymentStatus) && (prior.status === 'cancelled' || ['failed', 'expired', 'cancelled'].includes(prior.paymentStatus)))) {
+    store.keys[fingerprint] = crypto.randomUUID().replace(/-/g, ''); save(store);
+  }
   if (!/^[a-f0-9]{32}$/.test(store.keys[fingerprint])) fail('demo-storage-unavailable');
   return store.keys[fingerprint];
 }
-async function create(booking, key) {
+async function createAttempt(booking, key) {
   assertDemo();
   if (!/^[a-f0-9]{32}$/.test(key || '')) fail('invalid-idempotency-key');
   const fingerprint = await digest(bookingFingerprint(booking));
@@ -86,6 +91,15 @@ async function create(booking, key) {
   const record = { demo: true, bookingId: id, fingerprint, tourDate: booking.tourDate, participants, paymentMethod: booking.paymentMethod, language: booking.language === 'en' ? 'en' : 'he', pricePerPerson: 250, totalPrice: participants * 250, status: credit ? 'payment_pending' : 'pending', paymentStatus: credit ? 'awaiting_payment' : 'pending', capacityReserved: true, holdExpiresAt: credit ? Date.now() + 15 * 60000 : null };
   store.bookings[id] = record; save(store); return displayRecord(record);
 }
+async function create(booking, key) {
+  try { return await createAttempt(booking, key); }
+  catch (error) {
+    if (error.message !== 'booking-closed') throw error;
+    const replacement = await makeDemoIdempotencyKey(booking);
+    if (replacement === key) throw error;
+    return createAttempt(booking, replacement);
+  }
+}
 export async function resolveDemoBooking(id, outcome) {
   assertDemo();
   const store = load(), b = store.bookings[id];
@@ -104,7 +118,7 @@ export async function resolveDemoBooking(id, outcome) {
     }
   } else if (outcome === 'cancel') {
     Object.assign(b, { status: 'cancelled', capacityReserved: false, ...(['paid', 'pending_review'].includes(b.paymentStatus) ? { refundStatus: 'manual_review_required' } : { paymentStatus: 'cancelled' }) });
-  } else if (!['paid', 'pending_review'].includes(b.paymentStatus)) {
+  } else if (b.paymentMethod !== 'credit' && !['paid', 'pending_review'].includes(b.paymentStatus)) {
     Object.assign(b, { status: 'cancelled', paymentStatus: 'failed', capacityReserved: false });
   }
   save(store); return displayRecord(b);
@@ -115,6 +129,7 @@ export const demoBookingApi = {
   createBooking: create,
   async createCreditPayment(booking, key) {
     const result = await create(booking, key);
+    if (['paid', 'pending_review'].includes(result.paymentStatus)) fail('payment-already-completed');
     return { ...result, paymentUrl: `${window.location.origin}/booking?demoCheckout=${encodeURIComponent(result.bookingId)}` };
   },
   async getPaymentStatus(id, { signal } = {}) { if (signal?.aborted) fail('booking-request-interrupted'); return getDemoBooking(id); },

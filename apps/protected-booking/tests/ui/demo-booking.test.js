@@ -25,9 +25,39 @@ it('30 participants fill the date; the same request recovers and a new request i
   expect(s.getDemoAvailability().tourDates[input.tourDate].currentRegistrations).toBe(30);
   expect((await create(s,{participants:20})).bookingId).toBe(first.bookingId);
   await expect(create(s,{participants:1})).rejects.toThrow('capacity-exceeded');
-  await s.resolveDemoBooking(first.bookingId,'decline'); await s.resolveDemoBooking(first.bookingId,'decline');
+  await s.resolveDemoBooking(first.bookingId,'cancel'); await s.resolveDemoBooking(first.bookingId,'cancel');
   expect(s.getDemoAvailability().tourDates[input.tourDate].currentRegistrations).toBe(10);
-  await expect(create(s,{participants:20})).rejects.toThrow('booking-closed');
+  const replacement = await create(s,{participants:20});
+  expect(replacement.bookingId).not.toBe(first.bookingId);
+  expect(s.getDemoAvailability().tourDates[input.tourDate].currentRegistrations).toBe(30);
+});
+it('expiry rotates same-tab demo key once and opens a new attempt while pending keeps the key', async () => {
+  const s = await service(), key = await s.makeDemoIdempotencyKey(input);
+  const first = await s.demoBookingApi.createCreditPayment(input, key);
+  await s.resolveDemoBooking(first.bookingId, 'pending');
+  expect(await s.makeDemoIdempotencyKey(input)).toBe(key);
+  vi.advanceTimersByTime(16 * 60000);
+  expect((await s.demoBookingApi.getPaymentStatus(first.bookingId)).paymentStatus).toBe('expired');
+  const [one, two] = await Promise.all([s.makeDemoIdempotencyKey(input), s.makeDemoIdempotencyKey(input)]);
+  expect(one).not.toBe(key); expect(two).toBe(one);
+  const next = await s.demoBookingApi.createCreditPayment(input, one);
+  expect(next.bookingId).not.toBe(first.bookingId);
+  expect(await s.makeDemoIdempotencyKey(input)).toBe(one);
+});
+it('demo decline stays open for same-booking retry and preserves the fingerprint key', async () => {
+  const s = await service(), key = await s.makeDemoIdempotencyKey(input);
+  const first = await s.demoBookingApi.createCreditPayment(input, key);
+  expect(await s.resolveDemoBooking(first.bookingId, 'decline')).toMatchObject({ status: 'payment_pending', paymentStatus: 'awaiting_payment' });
+  expect(await s.makeDemoIdempotencyKey(input)).toBe(key);
+  expect(await s.demoBookingApi.retryCreditPayment(first.bookingId)).toMatchObject({ bookingId: first.bookingId, retried: true });
+});
+it('demo creation recovers once if expiry happens after the key was obtained', async () => {
+  const s = await service(), key = await s.makeDemoIdempotencyKey(input);
+  const first = await s.demoBookingApi.createCreditPayment(input, key);
+  vi.advanceTimersByTime(16 * 60000);
+  const next = await s.demoBookingApi.createCreditPayment(input, key);
+  expect(next.bookingId).not.toBe(first.bookingId);
+  expect(await s.makeDemoIdempotencyKey(input)).not.toBe(key);
 });
 it('pending, declined and cancelled outcomes never report a paid confirmation', async () => {
   const s = await service(); const record = await create(s);
