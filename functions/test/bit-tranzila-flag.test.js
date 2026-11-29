@@ -81,7 +81,7 @@ test('flag on: only an allowlisted txn_payment_method (or a verified card captur
   const id = (await f.call('createPayment', { body: BIT })).body.bookingId;
   for (const patch of [{ txn_payment_method: 'OTHER' }, { txn_payment_method: undefined }, { txn_payment_method: 'FIXTURE_BIT', txn_type: 'VERIFY' }, { txn_payment_method: 'FIXTURE_BIT', amount: 100 }, { txn_payment_method: 'FIXTURE_BIT', processor_response_code: '001' }]) {
     f.record(id, 42, patch);
-    assert.equal((await f.call('tranzilaWebhook', { query: { id }, body: { index: 42 } })).statusCode, 503);
+    assert.equal((await f.call('tranzilaWebhook', { query: { id }, body: { index: 42 } })).statusCode, patch.processor_response_code ? 200 : 503);
     assert.equal(f.booking(id).paymentStatus, 'awaiting_payment'); assert.equal(f.seats(), 0);
   }
   f.record(id, 42, { txn_payment_method: 'FIXTURE_BIT' });

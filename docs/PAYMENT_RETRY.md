@@ -20,7 +20,7 @@ for the same open booking after a declined card (`functions/src/payment-flow.js`
    - a verified capture: it is applied (booking becomes paid/confirmed), no new checkout is
      opened, and the response carries `applied: true`; or
    - a positively identified decline: a successful report for that exact row, terminal and
-     order with a non-`000` `processor_response_code`.
+     order, amount and currency with a non-`000` three-digit `processor_response_code`.
 
    A new checkout opens only when every row is a positively identified decline. Any other
    result (empty lookup, lookup error, transport timeout, non-OK response, report
@@ -30,6 +30,47 @@ for the same open booking after a declined card (`functions/src/payment-flow.js`
 
 A successful retry returns `{ bookingId, paymentUrl, retried: true }`, extends the checkout
 window by 15 minutes, and holds no seat.
+
+## Verified decline recording
+
+The adapter returns a verified `decline` receipt for a positively identified decline.
+The webhook records it atomically in `paymentWebhookDeliveries` and returns HTTP 200
+with the existing `awaiting_payment` status. The booking remains `payment_pending`,
+keeps its checkout deadline and reservation state, and creates no notification jobs.
+Duplicates are deduplicated by terminal and transaction index. Retry lookups and
+reconciliation use the same receipt path, including when a callback was lost.
+Declines received after expiry or capture record the attempt without changing lifecycle.
+Paid receipts retain all existing capture, cancellation and authorization checks.
+
+Each private ledger entry may contain `paymentAttempt.processor_response_code` and
+`paymentAttempt.card_brand`. Only a three-digit response code and recognized brand
+enum/name are retained. The [Reports API](https://docs.tranzila.com/docs/reports/tranzila-transaction-reports-api/gettransactions)
+returns `card_brand` as an enum (the published example is `2`); it is kept as a string
+without guessing a brand name from another API's numbering. A recognized
+`card_type_name`, if returned, is also accepted as a brand name. Missing or unsafe
+brand values are omitted. The existing fixtures originally contained no brand field;
+this change does not retrieve or backfill historical transactions.
+
+No raw report, card description, card digits/masks, expiry, CVV, tokens or checkout
+URL is added to the ledger metadata. The metadata is excluded from public status,
+booking records, notification jobs and logs.
+
+## A new submission after closure
+
+The browser binds a successful create's booking ID to the existing owner-bound,
+hashed form fingerprint. A successful status lookup that confirms an unpaid
+cancelled, expired or failed booking replaces that fingerprint's key. A subsequent
+identical form submission opens a new booking. An old status refresh cannot rotate
+the replacement key again.
+
+If the client has not seen closure (including older stored keys without the new
+booking-ID binding), HTTP 409 `booking-closed` rotates the key and retries create
+once. Concurrent recovery requests converge on the same replacement key. Timeouts,
+aborts, malformed responses, verification pending and all unknown outcomes retain
+the key. Open declined bookings retain it and use `retryCreditPayment` on the same
+booking. Paid and payment-review bookings retain their key; create replays return
+`payment-already-completed`, preventing the closure recovery from making another booking.
+The demo service follows the same closure/key-retention behavior.
 
 ## Report lag (closed for an empty report)
 

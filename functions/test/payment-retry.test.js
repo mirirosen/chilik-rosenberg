@@ -5,14 +5,14 @@ const { createBookingService } = require('../src/booking-service');
 const { createPaymentFlow } = require('../src/payment-flow');
 const NOW = Date.parse('2026-10-01T10:00:00Z');
 const KEY = 'a'.repeat(32);
-const declinedRow = () => Object.assign(new Error('provider-verification-pending'), { code: 'provider-verification-pending', declined: true });
+const declinedRow = (booking, transactionIndex = 1) => ({ verified: true, bookingId: booking.bookingId, transactionKey: `term:${transactionIndex}`, amount: 500, currency: 'ILS', event: 'decline', paymentAttempt: { processor_response_code: '033' } });
 const input = { name: 'Test', phone: '0501234567', email: 'a@example.com', participants: 2, tourDate: '2026-10-08', paymentMethod: 'credit', agreeToTerms: true, adultConfirmed: true };
 
 function setup(extra = {}) {
   const db = fakeDb(), bookings = createBookingService(db, Timestamp);
   let now = NOW, calls = 0;
   // The verified order lookup is on by default and finds one declined row; tests override it.
-  const provider = { assertReady() {}, assertLookupReady() {}, async findTransactionIndexes() { return { complete: true, transactionIndexes: [1] }; }, async verifyTransaction() { throw declinedRow(); }, async createCheckout() { calls++; return { paymentUrl: `https://directng.tranzila.com/t/?attempt=${calls}`, paymentTerminal: 'term' }; }, ...extra };
+  const provider = { assertReady() {}, assertLookupReady() {}, async findTransactionIndexes() { return { complete: true, transactionIndexes: [1] }; }, async verifyTransaction({ booking, transactionIndex }) { return declinedRow(booking, transactionIndex); }, async createCheckout() { calls++; return { paymentUrl: `https://directng.tranzila.com/t/?attempt=${calls}`, paymentTerminal: 'term' }; }, ...extra };
   const flow = createPaymentFlow({ db, bookings, Timestamp, provider, urlsFor: () => ({}), clock: () => now });
   const booking = id => db.data.get(bookings.bookingRef(id).path);
   return { db, bookings, flow, booking, advance: ms => { now += ms; }, calls: () => calls };
@@ -58,7 +58,7 @@ test('a verified capture found by the order lookup is applied instead of opening
   const s = setup({
     async findTransactionIndexes() { return { complete: true, transactionIndexes: [3, 4] }; },
     async verifyTransaction({ booking, transactionIndex }) {
-      if (transactionIndex === 3) throw declinedRow(); // the declined attempt
+      if (transactionIndex === 3) return declinedRow(booking, transactionIndex); // the declined attempt
       return { verified: true, bookingId: booking.bookingId, transactionKey: `term:${transactionIndex}`, amount: 500, currency: 'ILS', event: 'paid' };
     },
   });
@@ -72,7 +72,7 @@ test('a verified capture found by the order lookup is applied instead of opening
 });
 
 test('only a positively declined row allows the retry; every unverifiable state refuses it', async () => {
-  const declined = setup({ async findTransactionIndexes() { return { complete: true, transactionIndexes: [3] }; }, async verifyTransaction() { throw declinedRow(); } });
+  const declined = setup({ async findTransactionIndexes() { return { complete: true, transactionIndexes: [3] }; } });
   const a = await declined.flow.create('u', KEY, input);
   const ok = await declined.flow.retry('u', a.bookingId);
   assert.equal(ok.retried, true); assert.equal(ok.applied, undefined);
@@ -84,9 +84,14 @@ test('only a positively declined row allows the retry; every unverifiable state 
     'lookup fails': { async findTransactionIndexes() { throw new Error('provider-lookup-incomplete'); } },
     'empty lookup (report may lag a capture)': { async findTransactionIndexes() { return { complete: true, transactionIndexes: [] }; } },
     'lookup without rows field': { async findTransactionIndexes() { return { complete: true }; } },
-    'row transport timeout': { async findTransactionIndexes() { return { complete: true, transactionIndexes: [3, 4] }; }, async verifyTransaction({ transactionIndex }) { if (transactionIndex === 3) throw declinedRow(); throw unavailable(); } },
+    'incomplete lookup': { async findTransactionIndexes() { return { complete: false, transactionIndexes: [3] }; } },
+    'duplicate lookup indexes': { async findTransactionIndexes() { return { complete: true, transactionIndexes: [3, 3] }; } },
+    'invalid lookup index': { async findTransactionIndexes() { return { complete: true, transactionIndexes: [-1] }; } },
+    'row transport timeout': { async findTransactionIndexes() { return { complete: true, transactionIndexes: [3, 4] }; }, async verifyTransaction({ booking, transactionIndex }) { if (transactionIndex === 3) return declinedRow(booking, transactionIndex); throw unavailable(); } },
     'row report error': { async findTransactionIndexes() { return { complete: true, transactionIndexes: [4] }; }, async verifyTransaction() { throw Object.assign(new Error('provider-verification-pending'), { code: 'provider-verification-pending' }); } },
     'row not a verified capture': { async findTransactionIndexes() { return { complete: true, transactionIndexes: [4] }; }, async verifyTransaction() { return { verified: false }; } },
+    'unverified decline': { async verifyTransaction() { return { verified: false, event: 'decline' }; } },
+    'old declined marker without a receipt': { async verifyTransaction() { throw Object.assign(new Error('provider-verification-pending'), { declined: true }); } },
   };
   for (const [name, extra] of Object.entries(refusals)) {
     const s = setup(extra);
@@ -140,7 +145,7 @@ test('a failed retry handshake keeps the existing checkout and booking open', as
 });
 
 test('a webhook capture after the retry still confirms the booking exactly once', async () => {
-  const s = setup({ async verifyTransaction({ booking, transactionIndex }) { if (transactionIndex === 1) throw declinedRow(); return { verified: true, bookingId: booking.bookingId, transactionKey: `term:${transactionIndex}`, amount: 500, currency: 'ILS', event: 'paid' }; } });
+  const s = setup({ async verifyTransaction({ booking, transactionIndex }) { if (transactionIndex === 1) return declinedRow(booking, transactionIndex); return { verified: true, bookingId: booking.bookingId, transactionKey: `term:${transactionIndex}`, amount: 500, currency: 'ILS', event: 'paid' }; } });
   const { bookingId } = await s.flow.create('u', KEY, input);
   await s.flow.retry('u', bookingId);
   const paid = await s.flow.notify({ bookingId, transactionIndex: 9 });

@@ -148,14 +148,18 @@ test('card checkout expiry is time checked, releases nothing and late success en
   assert.equal(result.paymentStatus, 'pending_review'); assert.equal(result.capacityReserved, false);
   assert.equal(tourCount(db, service), 2);
 });
-test('verified decline closes once without touching counters; unverified decline cannot mutate', async () => {
+test('verified decline records once without closing or touching counters; unverified decline cannot mutate', async () => {
   const { db, service } = setup(); seedReserved(db, service, 'BK-aaaaaaaaaaaaaaaaaaaaaaa7', { status: 'confirmed' });
   const b = await service.create('u', key, { ...input, paymentMethod: 'credit' }, NOW);
   await assert.rejects(service.change(b.bookingId, 'decline', 'public', null, NOW), /unverified-provider-event/);
   const receipt = { verified: true, bookingId: b.bookingId, transactionKey: 't:1', amount: 500, currency: 'ILS' };
   const declined = await service.change(b.bookingId, 'decline', 'provider', receipt, NOW);
   await service.change(b.bookingId, 'decline', 'provider', receipt, NOW);
-  assert.equal(declined.paymentStatus, 'failed'); assert.equal(declined.status, 'cancelled');
+  assert.equal(declined.paymentStatus, 'creating'); assert.equal(declined.status, 'payment_pending');
+  assert.equal(declined.capacityReserved, false);
+  assert.equal(db.data.get(service.bookingRef(b.bookingId).path).revision, declined.revision);
+  assert.equal([...db.data.keys()].filter(path => path.startsWith('paymentWebhookDeliveries/')).length, 1);
+  assert.equal([...db.data.keys()].filter(path => path.startsWith('integrationJobs/')).length, 0);
   assert.equal(tourCount(db, service), 2);
 });
 test('provider transaction cannot pay two bookings; successful callback is idempotent', async () => {
@@ -181,12 +185,26 @@ test('validates real future session date, adult age, terms and payment method', 
   assert.equal(validateBooking({ ...input, totalPrice: 1 }, new Date(NOW)).totalPrice, 500);
 });
 
-test('decline followed by verified capture of the same transaction is reviewed', async () => {
+test('decline followed by an in-window verified capture of the same transaction confirms once', async () => {
   const { service } = setup(); const b = await service.create('u', key, { ...input, paymentMethod: 'credit' }, NOW);
   const receipt = { verified: true, bookingId: b.bookingId, transactionKey: 't:late', amount: 500, currency: 'ILS' };
   await service.change(b.bookingId, 'decline', 'provider', receipt, NOW);
   const result = await service.change(b.bookingId, 'paid', 'provider', receipt, NOW + 1000);
-  assert.equal(result.paymentStatus, 'pending_review'); assert.equal(result.capacityReserved, false);
+  assert.equal(result.paymentStatus, 'paid'); assert.equal(result.capacityReserved, true);
+  assert.equal(result.status, 'confirmed');
+});
+test('declines arriving after expiry or capture record the attempt without reopening or changing counters', async () => {
+  for (const priorEvent of ['expire', 'paid']) {
+    const { db, service } = setup();
+    const b = await service.create('u', key, { ...input, paymentMethod: 'credit' }, NOW);
+    const receipt = { verified: true, bookingId: b.bookingId, transactionKey: 't:1', amount: 500, currency: 'ILS' };
+    const before = await service.change(b.bookingId, priorEvent, 'provider', priorEvent === 'paid' ? receipt : null, NOW + 16 * 60000);
+    const after = await service.change(b.bookingId, 'decline', 'provider', { ...receipt, transactionKey: 't:2' }, NOW + 17 * 60000);
+    assert.equal(after.status, before.status); assert.equal(after.paymentStatus, before.paymentStatus);
+    assert.equal(after.capacityReserved, before.capacityReserved);
+    assert.equal(tourCount(db, service), priorEvent === 'paid' ? 2 : 0);
+    assert.ok([...db.data.values()].some(record => record.bookingId === b.bookingId && record.event === 'decline'));
+  }
 });
 test('second distinct captured payment is recorded and flagged, not fulfilled twice', async () => {
   const { db, service } = setup(); const b = await service.create('u', key, { ...input, paymentMethod: 'credit' }, NOW);

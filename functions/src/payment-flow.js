@@ -17,6 +17,9 @@ function createPaymentFlow({ db, bookings, Timestamp, provider, urlsFor, clock =
     const ref = bookings.bookingRef(booking.bookingId), lease = crypto.randomUUID();
     const state = await db.runTransaction(async tx => {
       const snap = await tx.get(ref), b = snap.data();
+      // A replay after a capture must never be mistaken for an expired attempt
+      // that the browser may replace with a new idempotency key.
+      if (['paid', 'pending_review'].includes(b.paymentStatus) || b.status === 'payment_review') throw failure('payment-already-completed');
       if (b.status !== 'payment_pending' || b.holdExpiresAt.toMillis() <= clock() || !['creating', 'awaiting_payment'].includes(b.paymentStatus)) throw failure('booking-closed');
       if (b.paymentStatus === 'awaiting_payment' && b.paymentUrl) return b;
       if (b.initiationLeaseUntil?.toMillis() > clock()) throw failure('payment-initiation-in-progress');
@@ -40,7 +43,8 @@ function createPaymentFlow({ db, bookings, Timestamp, provider, urlsFor, clock =
       return { bookingId: booking.bookingId, paymentUrl: checkout.paymentUrl };
     } catch (error) {
       // No URL was delivered; handshake alone is not a charge. A failed/uncertain
-      // initiation closes the booking (and releases a legacy hold), never generates a new idempotency key.
+      // initiation closes the booking (and releases a legacy hold). The browser
+      // keeps its key on this error until a later request confirms the closure.
       await bookings.change(booking.bookingId, 'initiation_failed', 'system:initiation', null, clock(), { initiationLease: lease });
       throw error;
     }
@@ -76,16 +80,19 @@ function createPaymentFlow({ db, bookings, Timestamp, provider, urlsFor, clock =
       if ((current.paymentLookups || 0) >= MAX_PAYMENT_LOOKUPS) throw failure('payment-retry-limit');
       tx.update(ref, { paymentLookups: (current.paymentLookups || 0) + 1 });
     });
-    let indexes;
-    try { ({ transactionIndexes: indexes } = await provider.findTransactionIndexes({ booking: b, nowMs: clock() })); }
+    let discovery;
+    try { discovery = await provider.findTransactionIndexes({ booking: b, nowMs: clock() }); }
     catch { throw pending(); }
+    const indexes = discovery?.transactionIndexes;
+    if (discovery?.complete !== true || !Array.isArray(indexes) || indexes.length > 20 || new Set(indexes).size !== indexes.length || !indexes.every(index => Number.isSafeInteger(index) && index > 0 && index < 1e12)) throw pending();
     let declines = 0;
-    for (const transactionIndex of indexes || []) {
+    for (const transactionIndex of indexes) {
       let receipt;
       try { receipt = await provider.verifyTransaction({ booking: b, transactionIndex }); }
-      catch (error) { if (error?.declined === true) { declines++; continue; } throw pending(); }
-      if (receipt?.verified !== true || receipt.event !== 'paid') throw pending();
-      const updated = await bookings.change(bookingId, 'paid', 'provider:tranzila', receipt, clock());
+      catch { throw pending(); }
+      if (receipt?.verified !== true || !['paid', 'decline'].includes(receipt.event)) throw pending();
+      const updated = await bookings.change(bookingId, receipt.event, 'provider:tranzila', receipt, clock());
+      if (receipt.event === 'decline') { declines++; continue; }
       return { bookingId, status: updated.status, paymentStatus: updated.paymentStatus, applied: true };
     }
     if (!declines) throw pending();
@@ -126,6 +133,7 @@ function createPaymentFlow({ db, bookings, Timestamp, provider, urlsFor, clock =
     // Browser notification only points to a report. No response, amount, nonce,
     // status or customer data from the callback can establish a receipt.
     const receipt = await provider.verifyTransaction({ booking: snap.data(), transactionIndex });
+    if (receipt?.verified !== true || !['paid', 'decline'].includes(receipt.event)) throw Object.assign(new Error('provider-verification-pending'), { code: 'provider-verification-pending', status: 503 });
     return bookings.change(bookingId, receipt.event, 'provider:tranzila', receipt, clock());
   }
   return { create, retry, notify };

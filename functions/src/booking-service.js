@@ -2,6 +2,7 @@
 const { validateBooking, fingerprint, identifiers, transition, fault } = require('./booking-core');
 const { APPROVED_WEEK_POLICY, validatePolicy, weekStartDate, assertWeeklyCounter, assertWeeklyAvailability } = require('./weekly-availability');
 const { enqueueConfirmedBookingWhatsApp } = require('./whatsapp-outbox');
+const { safePaymentAttempt } = require('./payment-attempt');
 const APP_ID = 'hilik-rosenberg-v1';
 const FULL_CODES = ['capacity-exceeded', 'tour-unavailable'];
 // Daily tour cap. Throws tour-unavailable/capacity-exceeded when there is no room.
@@ -39,6 +40,7 @@ function createBookingService(db, Timestamp, { weeklyPolicy = APPROVED_WEEK_POLI
       if (existing.exists) {
         const b = existing.data();
         if (b.requestFingerprint !== digest || b.ownerUid !== uid) throw fault('idempotency-conflict');
+        if (b.status === 'cancelled' && ['paid', 'pending_review'].includes(b.paymentStatus)) throw Object.assign(fault('payment-already-completed'), { status: 409 });
         if (b.status === 'cancelled' || ['expired', 'failed'].includes(b.paymentStatus)) throw fault('booking-closed');
         return { ...b, reused: true };
       }
@@ -83,6 +85,12 @@ function createBookingService(db, Timestamp, { weeklyPolicy = APPROVED_WEEK_POLI
       const deliveryRef = receipt ? db.doc(`paymentWebhookDeliveries/${fingerprint(receipt.transactionKey)}`) : null;
       const delivery = deliveryRef ? await tx.get(deliveryRef) : null;
       if (['paid', 'decline'].includes(event) && (!receipt || receipt.verified !== true || receipt.bookingId !== id || receipt.amount !== b.totalPrice || receipt.currency !== 'ILS' || !receipt.transactionKey)) throw fault('unverified-provider-event');
+      let paymentAttempt;
+      if (receipt?.paymentAttempt != null) {
+        if (!['paid', 'decline'].includes(event) || actor !== 'provider:tranzila') throw fault('unverified-provider-event');
+        const safe = safePaymentAttempt(receipt.paymentAttempt);
+        if (Object.keys(safe).length) paymentAttempt = safe;
+      }
       // Original charge references come only from the independently verified
       // provider receipt. Keep an explicit whitelist in the private ledger,
       // never the booking/status response, notifications or integration jobs.
@@ -146,7 +154,7 @@ function createBookingService(db, Timestamp, { weeklyPolicy = APPROVED_WEEK_POLI
       }
       // All reads above; no Firestore reads after the first write.
       if (deliveryRef) {
-        const record = { bookingId: id, event, ...(providerTransaction ? { providerTransaction } : {}), updatedAt: now };
+        const record = { bookingId: id, event, ...(providerTransaction ? { providerTransaction } : {}), ...(paymentAttempt ? { paymentAttempt } : {}), updatedAt: now };
         if (delivery?.exists) tx.update(deliveryRef, record);
         else tx.create(deliveryRef, { ...record, createdAt: now });
       }

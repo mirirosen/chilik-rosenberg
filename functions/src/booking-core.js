@@ -60,7 +60,13 @@ function transition(booking, event, nowMs = Date.now(), { capacityAvailable = fa
     if (booking.status === 'cancelled') return null;
     return { status: 'cancelled', capacityReserved: false, ...(['paid', 'pending_review'].includes(booking.paymentStatus) ? { refundStatus: 'manual_review_required' } : { paymentStatus: 'cancelled' }) };
   }
-  if (event === 'expire' || event === 'decline' || event === 'initiation_failed') {
+  if (event === 'decline') {
+    if (!viaProvider(booking)) throw fault('invalid-transition');
+    // Record the verified attempt without closing the checkout window, releasing
+    // legacy holds, reopening expired bookings or downgrading captured money.
+    return {};
+  }
+  if (event === 'expire' || event === 'initiation_failed') {
     if (!['creating', 'awaiting_payment'].includes(booking.paymentStatus) || booking.status === 'cancelled') return null;
     if (event === 'expire' && booking.holdExpiresAt.toMillis() > nowMs) return null;
     return { status: 'cancelled', paymentStatus: event === 'expire' ? 'expired' : 'failed', capacityReserved: false };

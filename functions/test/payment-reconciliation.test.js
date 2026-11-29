@@ -49,6 +49,20 @@ test('empty report and wrong capture cannot confirm from browser success or disc
   f.advance(3*60000); f.record(42,{amount:1}); await f.runner.run(f.ref);
   assert.equal(f.booking(f.id).paymentStatus,'awaiting_payment'); assert.equal(f.seats(),0); assert.equal(f.job().lastErrorCode,'provider-verification-pending');
 });
+test('reconciliation records a verified decline without closing the booking or scheduling notifications',async()=>{
+  const f=await setup(); f.record(42,{processor_response_code:'033',authorization_number:null,card_brand:2});
+  const result=await f.runner.run(f.ref);
+  assert.equal(result.pending,false); assert.equal(result.verified,0);
+  assert.equal(f.booking(f.id).status,'payment_pending'); assert.equal(f.booking(f.id).paymentStatus,'awaiting_payment');
+  assert.equal(f.seats(),0); assert.equal(f.jobsCount(),0); assert.equal(f.job().lastErrorCode,null);
+  const attempts=()=>[...f.db.data.entries()].filter(([path])=>path.startsWith('paymentWebhookDeliveries/'));
+  assert.equal(attempts().length,1); assert.equal(attempts()[0][1].event,'decline');
+  assert.deepEqual(attempts()[0][1].paymentAttempt,{processor_response_code:'033',card_brand:'2'});
+  const revision=f.booking(f.id).revision; f.advance(3*60000); await f.runner.run(f.ref);
+  assert.equal(f.booking(f.id).revision,revision); assert.equal(attempts().length,1);
+  f.record(43,{card_brand:'Visa'}); f.advance(5*60000); await f.runner.run(f.ref);
+  assert.equal(f.booking(f.id).paymentStatus,'paid'); assert.equal(attempts().length,2); assert.equal(f.seats(),2);
+});
 test('transient report outage retries without exposing upstream details or modifying payment',async()=>{
   const f=await setup(); f.outage(true); await f.runner.run(f.ref);
   assert.equal(f.job().status,'retry'); assert.equal(f.job().lastErrorCode,'payment-provider-unavailable');

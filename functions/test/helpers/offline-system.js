@@ -44,7 +44,13 @@ function fixture({ weeklyPolicy, paymentConfig = CONFIG } = {}) {
       return { ok: true, json: async () => ({ error_code: 0, thtk: 'fixture-handshake-token' }) };
     }
     assert.equal(url, 'https://report.tranzila.com/v1/transaction', 'no unrecognized network destinations');
-    const row = reports.get(JSON.parse(options.body).transaction_index);
+    const query = JSON.parse(options.body);
+    if (query.transaction_index === undefined) {
+      const order = query.ufields?.[0]?.value;
+      const matching = [...reports.values()].filter(row => order === undefined || row[paymentConfig.orderReportField] === order);
+      return { ok: true, json: async () => ({ transactions: matching, total: matching.length, rows: matching.length }) };
+    }
+    const row = reports.get(query.transaction_index);
     return { ok: true, json: async () => ({ transactions: row ? [row] : [] }) };
   } });
   const flow = createPaymentFlow({ db, bookings, Timestamp: ts, provider, clock: () => now, urlsFor: id => ({ success: `https://example.com/booking?payment=success&id=${id}`, failure: `https://example.com/booking?payment=failed&id=${id}`, notify: `https://example.com/notify?id=${id}` }) });
